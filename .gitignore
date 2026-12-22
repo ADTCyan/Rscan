@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target/
+/dist/
+/Rscan.exe
+/assets/rscan.ico
+
+# Debug / trace files
+rscan_boot_trace.txt
+desktop.ini
