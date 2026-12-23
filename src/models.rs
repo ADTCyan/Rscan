@@ -265,6 +265,20 @@ pub struct AppConfig {
     pub show_more: bool,
     pub theme: ThemePreference,
     pub append_pages_mode: bool,
+    #[serde(default)]
+    pub whiten_enabled: bool,
+    #[serde(default = "default_whiten_strength")]
+    pub whiten_strength: u8,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+}
+
+fn default_whiten_strength() -> u8 {
+    55
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -280,6 +294,9 @@ impl Default for AppConfig {
             show_more: false,
             theme: ThemePreference::System,
             append_pages_mode: true,
+            whiten_enabled: false,
+            whiten_strength: default_whiten_strength(),
+            check_updates_on_startup: true,
         }
     }
 }
@@ -360,6 +377,7 @@ pub struct ScannedPage {
     pub rotation_steps: u8, // 0, 1 (90° CW), 2 (180°), 3 (270° CW)
     pub crop: CropRect,
     pub is_preview_only: bool,
+    pub whiten_level: u8, // 0 = off, 1..=100 = strength
 }
 
 impl ScannedPage {
@@ -371,15 +389,21 @@ impl ScannedPage {
             rotation_steps: 0,
             crop: CropRect::default(),
             is_preview_only,
+            whiten_level: 0,
         }
     }
 
     pub fn rotated_image(&self) -> image::DynamicImage {
-        match self.rotation_steps % 4 {
+        let base = match self.rotation_steps % 4 {
             0 => self.original.clone(),
             1 => self.original.rotate90(),
             2 => self.original.rotate180(),
             _ => self.original.rotate270(),
+        };
+        if self.whiten_level > 0 {
+            crate::export::whiten_background(&base, self.whiten_level)
+        } else {
+            base
         }
     }
 

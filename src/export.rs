@@ -6,6 +6,58 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Whitens light/grayish/yellowish scanned paper backgrounds while keeping dark text and vivid colors intact.
+/// `strength` ranges from 1 (subtle) to 100 (strong).
+pub fn whiten_background(img: &DynamicImage, strength: u8) -> DynamicImage {
+    let s = strength.clamp(1, 100) as f32;
+    let white_point = (250.0 - s * 0.92).max(145.0);
+    let black_point = (s * 0.22).min(28.0);
+    let span = (white_point - black_point).max(1.0);
+
+    match img {
+        DynamicImage::ImageLuma8(gray) => {
+            let mut out = gray.clone();
+            for p in out.pixels_mut() {
+                let v = p.0[0] as f32;
+                let nv = if v >= white_point {
+                    255.0
+                } else {
+                    (((v - black_point) / span) * 255.0).clamp(0.0, 255.0)
+                };
+                p.0[0] = nv.round() as u8;
+            }
+            DynamicImage::ImageLuma8(out)
+        }
+        _ => {
+            let mut rgb = img.to_rgb8();
+            for p in rgb.pixels_mut() {
+                let r = p.0[0] as f32;
+                let g = p.0[1] as f32;
+                let b = p.0[2] as f32;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let sat = max_c - min_c;
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                // Pure white clip for light paper pixels (neutral or slightly yellowish)
+                if lum >= white_point && sat < 48.0 {
+                    p.0 = [255, 255, 255];
+                } else if sat < 65.0 {
+                    // Gentle levels stretch on neutral tones so shadows fade to white while text stays sharp
+                    let blend = 1.0 - (sat / 65.0) * 0.5;
+                    let nr = (((r - black_point) / span) * 255.0).clamp(0.0, 255.0);
+                    let ng = (((g - black_point) / span) * 255.0).clamp(0.0, 255.0);
+                    let nb = (((b - black_point) / span) * 255.0).clamp(0.0, 255.0);
+                    p.0[0] = (r + (nr - r) * blend).round().clamp(0.0, 255.0) as u8;
+                    p.0[1] = (g + (ng - g) * blend).round().clamp(0.0, 255.0) as u8;
+                    p.0[2] = (b + (nb - b) * blend).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            DynamicImage::ImageRgb8(rgb)
+        }
+    }
+}
+
 /// Apply brightness (-100..=100), contrast (-100..=100), and color mode adjustments in software
 /// whenever the hardware driver did not already apply them (or for virtual/post-processed scans).
 pub fn apply_adjustments(

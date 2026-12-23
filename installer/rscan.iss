@@ -1,7 +1,7 @@
 ; Script Inno Setup 6 pour Rscan — Scanner de documents Windows
 
 #define MyAppName "Rscan"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Rscan"
 #define MyAppExeName "Rscan.exe"
 

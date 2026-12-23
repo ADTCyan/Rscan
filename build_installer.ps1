@@ -29,4 +29,4 @@ if (-not $iscc) {
 Write-Host "2/2 Génération de l'installateur Windows via Inno Setup..." -ForegroundColor Cyan
 & $iscc "$PSScriptRoot\installer\rscan.iss"
 
-Write-Host "`nInstallateur prêt : $PSScriptRoot\dist\Rscan-Setup-0.1.0.exe" -ForegroundColor Green
+Write-Host "`nInstallateur prêt : $PSScriptRoot\dist\Rscan-Setup-0.1.1.exe" -ForegroundColor Green

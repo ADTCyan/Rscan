@@ -4,6 +4,7 @@ mod app;
 mod export;
 mod models;
 mod theme;
+mod updater;
 mod wia;
 
 use app::RscanApp;

@@ -4,6 +4,7 @@ use crate::models::{
     ScannerDevice, ThemePreference,
 };
 use crate::theme::{apply_fluent_theme, install_windows_fonts, FluentPalette};
+use crate::updater::{UpdateEvent, UpdateInfo, UpdaterClient};
 use crate::wia::{
     is_windows_dark_mode, open_file_in_windows, pick_folder_dialog, reveal_in_explorer,
     ScannerBackend, WorkerEvent,
@@ -54,7 +55,7 @@ pub struct RscanApp {
     pages: Vec<ScannedPage>,
     current_page_idx: usize,
     next_page_id: u64,
-    cached_texture: Option<(u64, u8, TextureHandle)>, // (page_id, rotation_steps, texture)
+    cached_texture: Option<(u64, u8, u8, TextureHandle)>, // (page_id, rotation_steps, whiten_level, texture)
 
     // Interactive crop dragging state
     active_drag: Option<(CropDragHandle, Pos2, CropRect)>,
@@ -62,6 +63,12 @@ pub struct RscanApp {
     // Profile creation modal
     show_save_profile_popup: bool,
     new_profile_name: String,
+
+    // GitHub updater
+    updater: UpdaterClient,
+    available_update: Option<UpdateInfo>,
+    is_downloading_update: bool,
+    update_banner_dismissed: bool,
 
     // Feedback & notifications
     error_banner: Option<String>,
@@ -90,6 +97,11 @@ impl RscanApp {
         let backend = ScannerBackend::spawn(cc.egui_ctx.clone());
         backend.refresh_devices();
 
+        let updater = UpdaterClient::new(cc.egui_ctx.clone());
+        if config.check_updates_on_startup {
+            updater.check_for_updates();
+        }
+
         Self {
             config,
             backend,
@@ -108,6 +120,10 @@ impl RscanApp {
             active_drag: None,
             show_save_profile_popup: false,
             new_profile_name: String::new(),
+            updater,
+            available_update: None,
+            is_downloading_update: false,
+            update_banner_dismissed: false,
             error_banner: None,
             toast: None,
             system_dark_cached: system_dark,
@@ -181,7 +197,11 @@ impl RscanApp {
                         self.pages.retain(|p| !p.is_preview_only);
                         let (img, dpi) = pages.into_iter().next().unwrap();
                         let id = self.alloc_page_id();
-                        self.pages.push(ScannedPage::new(id, img, dpi, true));
+                        let mut page = ScannedPage::new(id, img, dpi, true);
+                        if self.config.whiten_enabled {
+                            page.whiten_level = self.config.whiten_strength;
+                        }
+                        self.pages.push(page);
                         self.current_page_idx = self.pages.len() - 1;
                         self.cached_texture = None;
                     } else {
@@ -194,6 +214,9 @@ impl RscanApp {
                         for (idx, (img, dpi)) in pages.into_iter().enumerate() {
                             let id = self.alloc_page_id();
                             let mut page = ScannedPage::new(id, img, dpi, false);
+                            if self.config.whiten_enabled {
+                                page.whiten_level = self.config.whiten_strength;
+                            }
                             if idx == 0 {
                                 if let Some((crop, rot)) = inherited_crop_and_rot {
                                     page.crop = crop;
@@ -218,6 +241,26 @@ impl RscanApp {
                 WorkerEvent::ScanError(msg) => {
                     self.is_scanning = false;
                     self.cancel_flag = None;
+                    self.error_banner = Some(msg);
+                }
+            }
+        }
+
+        while let Some(uevt) = self.updater.try_recv() {
+            match uevt {
+                UpdateEvent::UpToDate => {}
+                UpdateEvent::Available(info) => {
+                    self.available_update = Some(info);
+                    self.update_banner_dismissed = false;
+                }
+                UpdateEvent::CheckFailed(_) => {}
+                UpdateEvent::DownloadFinished(installer_path) => {
+                    self.is_downloading_update = false;
+                    open_file_in_windows(&installer_path);
+                    std::process::exit(0);
+                }
+                UpdateEvent::DownloadFailed(msg) => {
+                    self.is_downloading_update = false;
                     self.error_banner = Some(msg);
                 }
             }
@@ -315,8 +358,11 @@ impl RscanApp {
 
     fn ensure_current_texture(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
         let page = self.pages.get(self.current_page_idx)?;
-        if let Some((cached_id, cached_rot, handle)) = &self.cached_texture {
-            if *cached_id == page.id && *cached_rot == page.rotation_steps {
+        if let Some((cached_id, cached_rot, cached_whiten, handle)) = &self.cached_texture {
+            if *cached_id == page.id
+                && *cached_rot == page.rotation_steps
+                && *cached_whiten == page.whiten_level
+            {
                 return Some(handle.clone());
             }
         }
@@ -331,11 +377,14 @@ impl RscanApp {
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         let handle = ctx.load_texture(
-            format!("scan_page_{}_{}", page.id, page.rotation_steps),
+            format!(
+                "scan_page_{}_{}_{}",
+                page.id, page.rotation_steps, page.whiten_level
+            ),
             color_img,
             TextureOptions::LINEAR,
         );
-        self.cached_texture = Some((page.id, page.rotation_steps, handle.clone()));
+        self.cached_texture = Some((page.id, page.rotation_steps, page.whiten_level, handle.clone()));
         Some(handle)
     }
 
@@ -979,6 +1028,65 @@ impl RscanApp {
                                         p.crop = CropRect::default();
                                     }
                                 }
+
+                                // Live background whitening toggle in toolbar
+                                let current_whiten = self
+                                    .pages
+                                    .get(self.current_page_idx)
+                                    .map(|p| p.whiten_level > 0)
+                                    .unwrap_or(false);
+                                let whiten_btn = egui::Button::new(
+                                    RichText::new(if current_whiten {
+                                        "✨ Fond blanchi"
+                                    } else {
+                                        "✨ Blanchir le fond"
+                                    })
+                                    .color(if current_whiten {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                                )
+                                .fill(if current_whiten {
+                                    pal.accent
+                                } else {
+                                    pal.input_bg
+                                });
+                                if ui
+                                    .add(whiten_btn)
+                                    .on_hover_text(
+                                        "Blanchir le fond gris/jaune du document scanné tout en gardant le texte net",
+                                    )
+                                    .clicked()
+                                {
+                                    let strength = self.config.whiten_strength.max(20);
+                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
+                                        p.whiten_level = if p.whiten_level > 0 { 0 } else { strength };
+                                        self.cached_texture = None;
+                                    }
+                                }
+                                if current_whiten {
+                                    let mut lvl = self
+                                        .pages
+                                        .get(self.current_page_idx)
+                                        .map(|p| p.whiten_level)
+                                        .unwrap_or(55);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut lvl, 10..=100)
+                                                .show_value(false)
+                                                .trailing_fill(true),
+                                        )
+                                        .on_hover_text("Intensité du blanchiment du fond")
+                                        .changed()
+                                    {
+                                        if let Some(p) = self.pages.get_mut(self.current_page_idx) {
+                                            p.whiten_level = lvl;
+                                            self.cached_texture = None;
+                                        }
+                                        self.config.whiten_strength = lvl;
+                                    }
+                                }
                             });
 
                             if !self.pages.is_empty() {
@@ -1106,6 +1214,75 @@ impl RscanApp {
                             });
                         });
                     });
+
+                // GitHub update banner if a newer release is available
+                let mut start_update_dl: Option<UpdateInfo> = None;
+                let mut open_update_url: Option<String> = None;
+                let mut dismiss_update = false;
+                if let Some(info) = &self.available_update {
+                    if !self.update_banner_dismissed {
+                        Frame::NONE
+                            .fill(if pal.is_dark {
+                                Color32::from_rgb(24, 52, 78)
+                            } else {
+                                Color32::from_rgb(227, 242, 253)
+                            })
+                            .inner_margin(Margin::symmetric(16, 9))
+                            .stroke(Stroke::new(1.0_f32, pal.accent))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "🚀 Nouvelle version {} disponible (actuelle : {})",
+                                            info.tag_name,
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                    );
+                                    if self.is_downloading_update {
+                                        ui.label(
+                                            RichText::new("Téléchargement…")
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                        );
+                                    } else if info.installer_url.is_some() {
+                                        let dl_btn = egui::Button::new(
+                                            RichText::new("Mettre à jour")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(pal.accent_text),
+                                        )
+                                        .fill(pal.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(4));
+                                        if ui.add(dl_btn).clicked() {
+                                            start_update_dl = Some(info.clone());
+                                        }
+                                    }
+                                    if ui.button("Voir sur GitHub").clicked() {
+                                        open_update_url = Some(info.html_url.clone());
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            dismiss_update = true;
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                }
+                if let Some(info) = start_update_dl {
+                    self.is_downloading_update = true;
+                    self.updater.download_installer(info);
+                }
+                if let Some(url) = open_update_url {
+                    open_file_in_windows(std::path::Path::new(&url));
+                }
+                if dismiss_update {
+                    self.update_banner_dismissed = true;
+                }
 
                 // Error banner if any
                 let mut dismiss_error = false;
