@@ -5,20 +5,24 @@
 ## Features
 
 - **Native Windows Scanner Support**: Uses the native Win32 **WIA 2.0 COM** API (`IWiaDevMgr2` / `IWiaTransfer`) to automatically detect USB, Wi-Fi, eSCL/Mopria, and WSD scanners without heavy vendor software suites.
+- **Multilingual UI & Installer**: Full support for **English**, **French**, **Spanish**, and **German**, selectable during installation and switchable inside the app.
 - **Modern Windows Scan-inspired UI**:
-  - Left Fluent settings sidebar (scanner selector, quick profiles, source Flatbed / Feeder / Duplex, file format, color mode, DPI resolution, and expandable *Show more* section for paper size, brightness, contrast, filename prefix, and output folder).
-  - Right preview workspace with an **8-handle interactive crop frame**, rule-of-thirds guides, real-time physical dimensions in millimeters/pixels, and ±90° rotation.
-- **Multi-Format Export**:
-  - **PDF** (including compact **multi-page PDFs** with direct JPEG `DCTDecode` embedding at exact physical dimensions based on DPI).
-  - **JPEG**, **PNG**, and **TIFF**.
-- **Quick Scan Profiles**: Save and reuse custom presets persisted in `%APPDATA%\Rscan\config.json`.
+  - Left Fluent settings sidebar (scanner selector, quick profiles, source Flatbed / Feeder / Duplex, file format, PDF compression & estimated size, Windows OCR toggle, color mode, DPI resolution, and expandable *Show more* section).
+  - Center preview canvas with an **8-handle interactive crop frame**, **zoom & pan** (`Ctrl + Scroll`), and real-time physical dimensions (`mm` / `px`).
+  - Right **page thumbnail panel** to reorder, select, or delete pages before exporting.
+- **Smart Image Processing**:
+  - **Auto-Crop**, **Auto-Deskew**, **Live Background Whitening**, **Crisp Document Text**, **±90° Rotation**, and **Assisted ID Card Mode (Front + Back on 1 A4 page)**.
+- **Searchable PDF & Multi-Format Export**:
+  - **PDF** (compact **multi-page PDFs** with adjustable compression and optional offline **Windows.Media.Ocr** searchable text layer).
+  - **JPEG**, **PNG**, and **TIFF**, plus **Import / Drag-and-Drop** of existing images, **Save As** dialog, 5 recent folders, and **Copy to Clipboard** (`Ctrl+C`).
+- **Automatic GitHub Updates**: Silently checks for new releases on startup (or manually from the sidebar footer) and updates in one click.
 - **Automatic Light / Dark Theme**: Syncs in real time with the Windows 10/11 system theme, with a manual toggle in the toolbar.
-- **Built-in Virtual Scanner**: Includes a *Virtual Scanner (Demo mode)* so you can test preview, cropping, rotation, and multi-page PDF assembly even without a physical scanner connected.
+- **Built-in Virtual Scanner**: Test every feature even without a physical scanner connected.
 
 ## Installation (Windows Installer)
 
-Download the latest installer (`Rscan-Setup-0.1.0.exe`) from the [Releases](https://github.com/ADTCyan/Rscan/releases) page.
-- Modern installer with optional Desktop shortcut and Start Menu entry.
+Download the latest multilingual installer (`Rscan-Setup-0.2.0.exe`) from the [Releases](https://github.com/ADTCyan/Rscan/releases) page.
+- Choose **English, Français, Español, or Deutsch** during setup.
 - Installs per-user by default (no administrator rights required) or system-wide.
 - Clean uninstaller available under *Windows Settings → Apps → Installed apps*.
 
@@ -40,3 +44,5 @@ The standalone optimized executable is output to `Rscan.exe` (and `target\releas
 
 - `Ctrl + Enter`: Start scanning
 - `Ctrl + S`: Save the scanned document
+- `Ctrl + C`: Copy current page to clipboard
+- `Ctrl + Scroll`: Zoom preview in / out

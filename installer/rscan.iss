@@ -1,7 +1,7 @@
-; Script Inno Setup 6 pour Rscan — Scanner de documents Windows
+; Script Inno Setup 6 multilingue (FR / EN / ES / DE) pour Rscan
 
 #define MyAppName "Rscan"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "Rscan"
 #define MyAppExeName "Rscan.exe"
 
@@ -11,11 +11,12 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-AppComments=Application légère et fluide de numérisation de documents pour Windows
+AppComments=Lightweight native Windows document scanner in Rust
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-; Installation par utilisateur par défaut (sans UAC obligatoire) ou pour tous les utilisateurs au choix
+ShowLanguageDialog=yes
+UsePreviousLanguage=no
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
@@ -24,14 +25,23 @@ OutputDir=..\dist
 OutputBaseFilename=Rscan-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\rscan.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-UninstallDisplayName={#MyAppName} — Scanner de documents
+UninstallDisplayName={#MyAppName} — Document Scanner
 WizardStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+
+[CustomMessages]
+english.ShortcutComment=Scan documents quickly from your printer
+french.ShortcutComment=Numériser des documents rapidement depuis votre imprimante
+spanish.ShortcutComment=Escanea documentos rápidamente desde tu impresora
+german.ShortcutComment=Dokumente schnell von Ihrem Drucker scannen
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -41,8 +51,23 @@ Source: "..\target\release\rscan.exe"; DestDir: "{app}"; DestName: "{#MyAppExeNa
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Numériser des documents depuis votre imprimante"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "Numériser des documents depuis votre imprimante"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "{cm:ShortcutComment}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; Comment: "{cm:ShortcutComment}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  CfgDir: string;
+  LangFile: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    CfgDir := ExpandConstant('{userappdata}\Rscan');
+    ForceDirectories(CfgDir);
+    LangFile := CfgDir + '\installer_lang.txt';
+    SaveStringToFile(LangFile, ActiveLanguage, False);
+  end;
+end;

@@ -1,5 +1,52 @@
+use crate::i18n::{tr, Language};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PdfQuality {
+    Max,
+    Balanced,
+    Lightweight,
+}
+
+impl Default for PdfQuality {
+    fn default() -> Self {
+        PdfQuality::Balanced
+    }
+}
+
+impl PdfQuality {
+    pub const ALL: [PdfQuality; 3] = [
+        PdfQuality::Max,
+        PdfQuality::Balanced,
+        PdfQuality::Lightweight,
+    ];
+
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = tr(lang);
+        match self {
+            PdfQuality::Max => t.pdf_q_max,
+            PdfQuality::Balanced => t.pdf_q_balanced,
+            PdfQuality::Lightweight => t.pdf_q_light,
+        }
+    }
+
+    pub fn jpeg_quality(self) -> u8 {
+        match self {
+            PdfQuality::Max => 94,
+            PdfQuality::Balanced => 82,
+            PdfQuality::Lightweight => 60,
+        }
+    }
+
+    pub fn max_dpi(self) -> Option<u32> {
+        match self {
+            PdfQuality::Max => None,
+            PdfQuality::Balanced => None,
+            PdfQuality::Lightweight => Some(180),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanSource {
@@ -15,11 +62,12 @@ impl ScanSource {
         ScanSource::Duplex,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = tr(lang);
         match self {
-            ScanSource::Flatbed => "Plateau",
-            ScanSource::Feeder => "Chargeur",
-            ScanSource::Duplex => "Chargeur (Recto-verso)",
+            ScanSource::Flatbed => t.flatbed,
+            ScanSource::Feeder => t.feeder,
+            ScanSource::Duplex => t.duplex,
         }
     }
 }
@@ -73,11 +121,12 @@ impl ColorMode {
         ColorMode::BlackAndWhite,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = tr(lang);
         match self {
-            ColorMode::Color => "Couleur",
-            ColorMode::Grayscale => "Nuances de gris",
-            ColorMode::BlackAndWhite => "Noir et blanc",
+            ColorMode::Color => t.color_color,
+            ColorMode::Grayscale => t.color_gray,
+            ColorMode::BlackAndWhite => t.color_bw,
         }
     }
 }
@@ -100,13 +149,14 @@ impl PaperSize {
         PaperSize::Legal,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = tr(lang);
         match self {
-            PaperSize::Default => "Par défaut (Pleine surface)",
+            PaperSize::Default => t.paper_default,
             PaperSize::A4 => "A4 (210 × 297 mm)",
-            PaperSize::Letter => "Lettre US (216 × 279 mm)",
+            PaperSize::Letter => "Letter US (216 × 279 mm)",
             PaperSize::A5 => "A5 (148 × 210 mm)",
-            PaperSize::Legal => "Légal US (216 × 356 mm)",
+            PaperSize::Legal => "Legal US (216 × 356 mm)",
         }
     }
 
@@ -271,6 +321,16 @@ pub struct AppConfig {
     pub whiten_strength: u8,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    #[serde(default = "Language::detect_initial")]
+    pub language: Language,
+    #[serde(default)]
+    pub ask_save_as: bool,
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub pdf_quality: PdfQuality,
+    #[serde(default)]
+    pub ocr_enabled: bool,
 }
 
 fn default_whiten_strength() -> u8 {
@@ -297,11 +357,21 @@ impl Default for AppConfig {
             whiten_enabled: false,
             whiten_strength: default_whiten_strength(),
             check_updates_on_startup: true,
+            language: Language::detect_initial(),
+            ask_save_as: false,
+            recent_folders: Vec::new(),
+            pdf_quality: PdfQuality::Balanced,
+            ocr_enabled: false,
         }
     }
 }
 
 impl AppConfig {
+    pub fn push_recent_folder(&mut self, folder: PathBuf) {
+        self.recent_folders.retain(|f| f != &folder);
+        self.recent_folders.insert(0, folder);
+        self.recent_folders.truncate(5);
+    }
     pub fn config_path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -378,6 +448,8 @@ pub struct ScannedPage {
     pub crop: CropRect,
     pub is_preview_only: bool,
     pub whiten_level: u8, // 0 = off, 1..=100 = strength
+    pub enhance_text: bool,
+    pub revision: u32, // incremented when original is modified (e.g. deskew)
 }
 
 impl ScannedPage {
@@ -390,21 +462,35 @@ impl ScannedPage {
             crop: CropRect::default(),
             is_preview_only,
             whiten_level: 0,
+            enhance_text: false,
+            revision: 0,
         }
     }
 
+    pub fn cache_key(&self) -> (u64, u32, u8, u8, bool) {
+        (
+            self.id,
+            self.revision,
+            self.rotation_steps,
+            self.whiten_level,
+            self.enhance_text,
+        )
+    }
+
     pub fn rotated_image(&self) -> image::DynamicImage {
-        let base = match self.rotation_steps % 4 {
+        let mut img = match self.rotation_steps % 4 {
             0 => self.original.clone(),
             1 => self.original.rotate90(),
             2 => self.original.rotate180(),
             _ => self.original.rotate270(),
         };
         if self.whiten_level > 0 {
-            crate::export::whiten_background(&base, self.whiten_level)
-        } else {
-            base
+            img = crate::export::whiten_background(&img, self.whiten_level);
         }
+        if self.enhance_text {
+            img = crate::export::enhance_document_text(&img);
+        }
+        img
     }
 
     pub fn oriented_dimensions(&self) -> (u32, u32) {

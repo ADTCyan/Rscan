@@ -22,20 +22,25 @@ use windows::Win32::Devices::ImageAcquisition::{
     WIA_IPS_XEXTENT, WIA_IPS_XPOS, WIA_IPS_XRES, WIA_IPS_YEXTENT, WIA_IPS_YPOS, WIA_IPS_YRES,
     WIA_TRANSFER_MSG_NEW_PAGE, WIA_TRANSFER_MSG_STATUS,
 };
-use windows::Win32::Foundation::{E_ABORT, HWND};
+use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND};
 use windows::Win32::System::Com::StructuredStorage::{
     PROPSPEC, PROPSPEC_0, PRSPEC_PROPID,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, IStream,
-    CLSCTX_LOCAL_SERVER, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     STGM_CREATE, STGM_READWRITE, STGM_SHARE_DENY_NONE,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
-    SHCreateStreamOnFileW, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, SHCreateStreamOnFileW, ShellExecuteW, FOS_ALLOWMULTISELECT,
+    FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -1197,6 +1202,163 @@ pub fn pick_folder_dialog(initial_dir: &Path) -> Option<PathBuf> {
 
         path_str.map(PathBuf::from)
     }
+}
+
+/// Opens native Windows Save File dialog (`IFileSaveDialog`).
+pub fn save_file_dialog(
+    initial_dir: &Path,
+    default_name: &str,
+    format: crate::models::FileFormat,
+) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)
+            .ok()?;
+
+        let ext = format.extension();
+        let label_h = HSTRING::from(format!("{} (*.{ext})", format.label()));
+        let spec_h = HSTRING::from(format!("*.{ext}"));
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label_h.as_ptr()),
+            pszSpec: PCWSTR(spec_h.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+        let _ = dialog.SetDefaultExtension(&HSTRING::from(ext));
+        let _ = dialog.SetFileName(&HSTRING::from(format!("{default_name}.{ext}")));
+
+        if initial_dir.exists() {
+            let dir_h = HSTRING::from(initial_dir.to_string_lossy().as_ref());
+            if let Ok(folder_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_h, None) {
+                let _ = dialog.SetFolder(&folder_item);
+            }
+        }
+
+        if dialog.Show(HWND::default()).is_err() {
+            return None;
+        }
+
+        let item = dialog.GetResult().ok()?;
+        let raw_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = raw_pwstr.to_string().ok();
+        CoTaskMemFree(Some(raw_pwstr.0 as *const std::ffi::c_void));
+
+        path_str.map(PathBuf::from)
+    }
+}
+
+/// Opens native Windows multi-file picker (`IFileOpenDialog`) to import existing images.
+pub fn pick_image_files_dialog(initial_dir: &Path) -> Vec<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let Ok(dialog): Result<IFileOpenDialog, _> =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT);
+        }
+
+        let label_h = HSTRING::from("Images (*.jpg;*.jpeg;*.png;*.tiff;*.bmp)");
+        let spec_h = HSTRING::from("*.jpg;*.jpeg;*.png;*.tif;*.tiff;*.bmp");
+        let filter = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label_h.as_ptr()),
+            pszSpec: PCWSTR(spec_h.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filter);
+
+        if initial_dir.exists() {
+            let dir_h = HSTRING::from(initial_dir.to_string_lossy().as_ref());
+            if let Ok(folder_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_h, None) {
+                let _ = dialog.SetFolder(&folder_item);
+            }
+        }
+
+        if dialog.Show(HWND::default()).is_err() {
+            return Vec::new();
+        }
+
+        let Ok(results) = dialog.GetResults() else {
+            return Vec::new();
+        };
+        let count = results.GetCount().unwrap_or(0);
+        let mut paths = Vec::new();
+        for i in 0..count {
+            if let Ok(item) = results.GetItemAt(i) {
+                if let Ok(raw_pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(s) = raw_pwstr.to_string() {
+                        paths.push(PathBuf::from(s));
+                    }
+                    CoTaskMemFree(Some(raw_pwstr.0 as *const std::ffi::c_void));
+                }
+            }
+        }
+        paths
+    }
+}
+
+/// Copies a `DynamicImage` directly into the Windows clipboard as a standard CF_DIB (24-bit BGR) bitmap.
+pub fn copy_image_to_clipboard(img: &DynamicImage) -> Result<(), String> {
+    const CF_DIB: u32 = 8;
+
+    let rgb = img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    let row_stride = ((w * 3 + 3) / 4) * 4;
+    let pixel_bytes = (row_stride * h) as usize;
+    let total_size = 40 + pixel_bytes;
+
+    let mut dib = vec![0u8; total_size];
+    // BITMAPINFOHEADER (40 bytes)
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+    dib[8..12].copy_from_slice(&(h as i32).to_le_bytes()); // bottom-up DIB
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+    for y in 0..h {
+        let src_y = h - 1 - y;
+        let dst_row = 40 + (y * row_stride) as usize;
+        for x in 0..w {
+            let p = rgb.get_pixel(x, src_y).0;
+            let off = dst_row + (x * 3) as usize;
+            dib[off] = p[2]; // B
+            dib[off + 1] = p[1]; // G
+            dib[off + 2] = p[0]; // R
+        }
+    }
+
+    unsafe {
+        OpenClipboard(HWND::default())
+            .map_err(|e| format!("Impossible d'ouvrir le presse-papiers : {e}"))?;
+        let _ = EmptyClipboard();
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_size)
+            .map_err(|e| {
+                let _ = CloseClipboard();
+                format!("Erreur mémoire presse-papiers : {e}")
+            })?;
+
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return Err("Impossible de verrouiller la mémoire presse-papiers.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, total_size);
+        let _ = GlobalUnlock(hmem);
+
+        let res = SetClipboardData(CF_DIB, HANDLE(hmem.0));
+        let _ = CloseClipboard();
+        res.map_err(|e| format!("Échec de copie dans le presse-papiers : {e}"))?;
+    }
+
+    Ok(())
 }
 
 /// Opens a file with its default Windows application.

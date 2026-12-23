@@ -2,7 +2,9 @@
 
 mod app;
 mod export;
+mod i18n;
 mod models;
+mod ocr;
 mod theme;
 mod updater;
 mod wia;

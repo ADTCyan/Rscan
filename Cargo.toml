@@ -1,8 +1,8 @@
 [package]
 name = "rscan"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Application Windows légère et fluide de numérisation de documents en Rust"
+description = "Lightweight native Windows document scanner in Rust (WIA 2.0)"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
@@ -12,15 +12,23 @@ serde_json = "1.0"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Devices",
     "Win32_Devices_ImageAcquisition",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Variant",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

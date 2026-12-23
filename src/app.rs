@@ -1,18 +1,22 @@
-use crate::export::export_pages;
+use crate::export::{
+    auto_crop_rect, auto_deskew, compose_id_card_a4, estimate_export_size_kb, export_pages,
+};
+use crate::i18n::{tr, Language};
 use crate::models::{
-    AppConfig, ColorMode, CropRect, FileFormat, PaperSize, ScanProfile, ScanSource, ScannedPage,
-    ScannerDevice, ThemePreference,
+    AppConfig, ColorMode, CropRect, FileFormat, PaperSize, PdfQuality, ScanProfile, ScanSource,
+    ScannedPage, ScannerDevice, ThemePreference,
 };
 use crate::theme::{apply_fluent_theme, install_windows_fonts, FluentPalette};
 use crate::updater::{UpdateEvent, UpdateInfo, UpdaterClient};
 use crate::wia::{
-    is_windows_dark_mode, open_file_in_windows, pick_folder_dialog, reveal_in_explorer,
-    ScannerBackend, WorkerEvent,
+    copy_image_to_clipboard, is_windows_dark_mode, open_file_in_windows, pick_folder_dialog,
+    pick_image_files_dialog, reveal_in_explorer, save_file_dialog, ScannerBackend, WorkerEvent,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
     Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,9 +35,22 @@ enum CropDragHandle {
     MoveInside,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManualUpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+}
+
+enum IdCardFlow {
+    Inactive,
+    WaitingForFront,
+    WaitingForBack(image::DynamicImage),
+}
+
 struct ToastBanner {
     title: String,
-    saved_path: PathBuf,
+    saved_path: Option<PathBuf>,
     created_at: Instant,
 }
 
@@ -51,14 +68,20 @@ pub struct RscanApp {
     scan_status: String,
     cancel_flag: Option<Arc<AtomicBool>>,
 
-    // Scanned / previewed pages & texture cache
+    // Scanned / previewed pages & texture caches
     pages: Vec<ScannedPage>,
     current_page_idx: usize,
     next_page_id: u64,
-    cached_texture: Option<(u64, u8, u8, TextureHandle)>, // (page_id, rotation_steps, whiten_level, texture)
+    cached_texture: Option<((u64, u32, u8, u8, bool), TextureHandle)>,
+    thumb_cache: HashMap<(u64, u32, u8, u8, bool), TextureHandle>,
 
-    // Interactive crop dragging state
+    // Interactive crop & zoom/pan state
     active_drag: Option<(CropDragHandle, Pos2, CropRect)>,
+    zoom: f32,
+    pan: Vec2,
+
+    // Assisted ID card front+back mode
+    id_card_flow: IdCardFlow,
 
     // Profile creation modal
     show_save_profile_popup: bool,
@@ -69,6 +92,7 @@ pub struct RscanApp {
     available_update: Option<UpdateInfo>,
     is_downloading_update: bool,
     update_banner_dismissed: bool,
+    manual_update_status: ManualUpdateStatus,
 
     // Feedback & notifications
     error_banner: Option<String>,
@@ -117,13 +141,18 @@ impl RscanApp {
             current_page_idx: 0,
             next_page_id: 1,
             cached_texture: None,
+            thumb_cache: HashMap::new(),
             active_drag: None,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            id_card_flow: IdCardFlow::Inactive,
             show_save_profile_popup: false,
             new_profile_name: String::new(),
             updater,
             available_update: None,
             is_downloading_update: false,
             update_banner_dismissed: false,
+            manual_update_status: ManualUpdateStatus::Idle,
             error_banner: None,
             toast: None,
             system_dark_cached: system_dark,
@@ -156,7 +185,6 @@ impl RscanApp {
                     self.is_loading_devices = false;
                     self.devices = list;
 
-                    // Restore previously used scanner if present, otherwise prefer first real physical scanner
                     if let Some(last_id) = &self.config.last_device_id {
                         if let Some(pos) = self.devices.iter().position(|d| &d.id == last_id) {
                             self.selected_device_idx = pos;
@@ -182,7 +210,33 @@ impl RscanApp {
                         continue;
                     }
 
-                    // Remember crop region from an active preview so scanning immediately applies the user's preview crop!
+                    // Handle assisted ID Card 2-step flow
+                    if !is_preview {
+                        match std::mem::replace(&mut self.id_card_flow, IdCardFlow::Inactive) {
+                            IdCardFlow::WaitingForFront => {
+                                let (front_img, _) = pages.into_iter().next().unwrap();
+                                self.id_card_flow = IdCardFlow::WaitingForBack(front_img);
+                                continue;
+                            }
+                            IdCardFlow::WaitingForBack(front_img) => {
+                                let (back_img, _) = pages.into_iter().next().unwrap();
+                                let combined = compose_id_card_a4(&front_img, &back_img);
+                                let id = self.alloc_page_id();
+                                let mut page = ScannedPage::new(id, combined, 300, false);
+                                if self.config.whiten_enabled {
+                                    page.whiten_level = self.config.whiten_strength;
+                                }
+                                self.pages.retain(|p| !p.is_preview_only);
+                                self.pages.push(page);
+                                self.current_page_idx = self.pages.len() - 1;
+                                self.cached_texture = None;
+                                self.reset_view();
+                                continue;
+                            }
+                            IdCardFlow::Inactive => {}
+                        }
+                    }
+
                     let inherited_crop_and_rot = if !is_preview
                         && self.pages.len() == 1
                         && self.pages[0].is_preview_only
@@ -193,7 +247,6 @@ impl RscanApp {
                     };
 
                     if is_preview {
-                        // Replace preview or single preview page
                         self.pages.retain(|p| !p.is_preview_only);
                         let (img, dpi) = pages.into_iter().next().unwrap();
                         let id = self.alloc_page_id();
@@ -204,8 +257,8 @@ impl RscanApp {
                         self.pages.push(page);
                         self.current_page_idx = self.pages.len() - 1;
                         self.cached_texture = None;
+                        self.reset_view();
                     } else {
-                        // Remove temporary preview page before adding final scan(s)
                         self.pages.retain(|p| !p.is_preview_only);
                         if !self.config.append_pages_mode {
                             self.pages.clear();
@@ -227,8 +280,8 @@ impl RscanApp {
                         }
                         self.current_page_idx = self.pages.len().saturating_sub(1);
                         self.cached_texture = None;
+                        self.reset_view();
 
-                        // If single-page mode (or non-PDF single scan when append mode is off), auto-save right away like Windows Scan!
                         if !self.config.append_pages_mode {
                             self.save_document_now();
                         }
@@ -248,12 +301,22 @@ impl RscanApp {
 
         while let Some(uevt) = self.updater.try_recv() {
             match uevt {
-                UpdateEvent::UpToDate => {}
+                UpdateEvent::UpToDate => {
+                    if self.manual_update_status == ManualUpdateStatus::Checking {
+                        self.manual_update_status = ManualUpdateStatus::UpToDate;
+                    }
+                }
                 UpdateEvent::Available(info) => {
                     self.available_update = Some(info);
                     self.update_banner_dismissed = false;
+                    self.manual_update_status = ManualUpdateStatus::Idle;
                 }
-                UpdateEvent::CheckFailed(_) => {}
+                UpdateEvent::CheckFailed(msg) => {
+                    if self.manual_update_status == ManualUpdateStatus::Checking {
+                        self.manual_update_status = ManualUpdateStatus::Idle;
+                        self.error_banner = Some(msg);
+                    }
+                }
                 UpdateEvent::DownloadFinished(installer_path) => {
                     self.is_downloading_update = false;
                     open_file_in_windows(&installer_path);
@@ -267,10 +330,46 @@ impl RscanApp {
         }
     }
 
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
     fn alloc_page_id(&mut self) -> u64 {
         let id = self.next_page_id;
         self.next_page_id += 1;
         id
+    }
+
+    fn import_image_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut imported_any = false;
+        for path in paths {
+            match image::open(&path) {
+                Ok(img) => {
+                    self.pages.retain(|p| !p.is_preview_only);
+                    let id = self.alloc_page_id();
+                    let mut page = ScannedPage::new(id, img, 300, false);
+                    if self.config.whiten_enabled {
+                        page.whiten_level = self.config.whiten_strength;
+                    }
+                    self.pages.push(page);
+                    imported_any = true;
+                }
+                Err(e) => {
+                    self.error_banner = Some(format!(
+                        "Impossible d'importer {} : {e}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ));
+                }
+            }
+        }
+        if imported_any {
+            self.current_page_idx = self.pages.len().saturating_sub(1);
+            self.cached_texture = None;
+            self.reset_view();
+        }
     }
 
     fn trigger_scan(&mut self, is_preview: bool) {
@@ -289,63 +388,81 @@ impl RscanApp {
         self.is_scanning = true;
         self.scan_is_preview = is_preview;
         self.scan_progress = 0.04;
+        let t = tr(self.config.language);
         self.scan_status = if is_preview {
-            "Préparation de l'aperçu…".to_string()
+            t.preview_in_progress.to_string()
         } else {
-            "Préparation de la numérisation…".to_string()
+            t.scan_in_progress.to_string()
         };
 
-        let flag = self
-            .backend
-            .start_scan(&device, self.config.settings.clone(), is_preview);
+        let mut settings = self.config.settings.clone();
+        if !matches!(self.id_card_flow, IdCardFlow::Inactive) {
+            settings.source = ScanSource::Flatbed;
+        }
+
+        let flag = self.backend.start_scan(&device, settings, is_preview);
         self.cancel_flag = Some(flag);
     }
 
     fn save_document_now(&mut self) {
-        let ready_pages: Vec<&ScannedPage> =
-            self.pages.iter().filter(|p| !p.is_preview_only).collect();
-
-        // Allow exporting even from preview if user explicitly clicks "Enregistrer maintenant", otherwise export scanned pages
-        let target_slice: &[ScannedPage] = if ready_pages.is_empty() && !self.pages.is_empty() {
-            &self.pages
-        } else {
-            // Ensure preview-only pages are cleared if we have real pages
+        let ready_count = self.pages.iter().filter(|p| !p.is_preview_only).count();
+        if ready_count > 0 {
             self.pages.retain(|p| !p.is_preview_only);
             if self.current_page_idx >= self.pages.len() {
                 self.current_page_idx = self.pages.len().saturating_sub(1);
             }
-            &self.pages
-        };
-
-        if target_slice.is_empty() {
+        }
+        if self.pages.is_empty() {
             return;
         }
 
+        let override_path = if self.config.ask_save_as {
+            let Some(chosen) = save_file_dialog(
+                &self.config.output_folder,
+                &self.config.file_prefix,
+                self.config.settings.file_format,
+            ) else {
+                return;
+            };
+            if let Some(parent) = chosen.parent() {
+                self.config.output_folder = parent.to_path_buf();
+                self.config.push_recent_folder(parent.to_path_buf());
+                self.config.save();
+            }
+            Some(chosen)
+        } else {
+            None
+        };
+
         match export_pages(
-            target_slice,
+            &self.pages,
             &self.config.output_folder,
             &self.config.file_prefix,
             self.config.settings.file_format,
+            self.config.pdf_quality,
+            self.config.ocr_enabled,
+            override_path,
         ) {
             Ok((saved_path, file_count)) => {
+                if let Some(parent) = saved_path.parent() {
+                    self.config.push_recent_folder(parent.to_path_buf());
+                    self.config.save();
+                }
                 let file_name = saved_path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| saved_path.display().to_string());
                 let title = if file_count > 1 {
-                    format!("{file_count} fichiers enregistrés ({file_name}…)")
-                } else if target_slice.len() > 1 {
-                    format!(
-                        "PDF de {} pages enregistré : {file_name}",
-                        target_slice.len()
-                    )
+                    format!("{file_count} files saved ({file_name}…)")
+                } else if self.pages.len() > 1 {
+                    format!("PDF ({} pages): {file_name}", self.pages.len())
                 } else {
-                    format!("Enregistré sous {file_name}")
+                    file_name
                 };
 
                 self.toast = Some(ToastBanner {
                     title,
-                    saved_path,
+                    saved_path: Some(saved_path),
                     created_at: Instant::now(),
                 });
                 self.error_banner = None;
@@ -358,18 +475,14 @@ impl RscanApp {
 
     fn ensure_current_texture(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
         let page = self.pages.get(self.current_page_idx)?;
-        if let Some((cached_id, cached_rot, cached_whiten, handle)) = &self.cached_texture {
-            if *cached_id == page.id
-                && *cached_rot == page.rotation_steps
-                && *cached_whiten == page.whiten_level
-            {
+        let key = page.cache_key();
+        if let Some((cached_key, handle)) = &self.cached_texture {
+            if *cached_key == key {
                 return Some(handle.clone());
             }
         }
 
         let mut img = page.rotated_image();
-        // Downscale GPU preview texture if larger than 2200px so rendering stays 120 FPS & low VRAM
-        // (full resolution original image is preserved intact in `page.original` for export!)
         if img.width() > 2200 || img.height() > 2200 {
             img = img.thumbnail(2200, 2200);
         }
@@ -377,52 +490,73 @@ impl RscanApp {
         let size = [rgba.width() as usize, rgba.height() as usize];
         let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
         let handle = ctx.load_texture(
-            format!(
-                "scan_page_{}_{}_{}",
-                page.id, page.rotation_steps, page.whiten_level
-            ),
+            format!("scan_page_{}_{}_{}_{}_{}", key.0, key.1, key.2, key.3, key.4),
             color_img,
             TextureOptions::LINEAR,
         );
-        self.cached_texture = Some((page.id, page.rotation_steps, page.whiten_level, handle.clone()));
+        self.cached_texture = Some((key, handle.clone()));
         Some(handle)
+    }
+
+    fn ensure_thumb_texture(
+        thumb_cache: &mut HashMap<(u64, u32, u8, u8, bool), TextureHandle>,
+        ctx: &egui::Context,
+        page: &ScannedPage,
+    ) -> TextureHandle {
+        let key = page.cache_key();
+        if let Some(handle) = thumb_cache.get(&key) {
+            return handle.clone();
+        }
+        let thumb = page.rotated_image().thumbnail(140, 190).to_rgba8();
+        let size = [thumb.width() as usize, thumb.height() as usize];
+        let color_img = ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+        let handle = ctx.load_texture(
+            format!("thumb_{}_{}_{}_{}_{}", key.0, key.1, key.2, key.3, key.4),
+            color_img,
+            TextureOptions::LINEAR,
+        );
+        thumb_cache.insert(key, handle.clone());
+        handle
     }
 
     fn render_left_sidebar(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
+        let lang = self.config.language;
+        let t = tr(lang);
 
         egui::SidePanel::left("windows_scan_sidebar")
             .resizable(false)
-            .exact_width(332.0)
+            .exact_width(336.0)
             .frame(
                 Frame::NONE
                     .fill(pal.sidebar_bg)
                     .stroke(Stroke::new(1.0_f32, pal.divider)),
             )
             .show(ctx, |ui| {
-                // Bottom pinned action bar ("Aperçu" + "Numériser") matching Windows Scan
+                // Bottom pinned action bar ("Aperçu" + "Numériser" + ID Card + version/update footer)
                 egui::TopBottomPanel::bottom("sidebar_bottom_actions")
                     .resizable(false)
                     .frame(
                         Frame::NONE
                             .fill(pal.sidebar_bg)
-                            .inner_margin(Margin::symmetric(20, 16))
+                            .inner_margin(Margin::symmetric(18, 12))
                             .stroke(Stroke::new(1.0_f32, pal.divider)),
                     )
                     .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
                         ui.add_enabled_ui(!self.is_scanning && !self.devices.is_empty(), |ui| {
                             let avail_w = ui.available_width();
                             let gap = 10.0;
                             let btn_w = ((avail_w - gap) * 0.5).max(110.0);
-                            let btn_h = 40.0;
+                            let btn_h = 38.0;
 
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
 
-                                // "Aperçu" secondary Fluent button
                                 let preview_btn = egui::Button::new(
-                                    RichText::new("🔍  Aperçu")
-                                        .size(14.0)
+                                    RichText::new(t.preview_btn)
+                                        .size(13.5)
                                         .color(pal.text_primary),
                                 )
                                 .min_size(Vec2::new(btn_w, btn_h))
@@ -430,27 +564,21 @@ impl RscanApp {
                                 .stroke(Stroke::new(1.0_f32, pal.border))
                                 .corner_radius(CornerRadius::same(5));
 
-                                if ui
-                                    .add(preview_btn)
-                                    .on_hover_text(
-                                        "Effectuer un aperçu rapide pour vérifier et recadrer la zone à numériser",
-                                    )
-                                    .clicked()
-                                {
+                                if ui.add(preview_btn).clicked() {
+                                    self.id_card_flow = IdCardFlow::Inactive;
                                     self.trigger_scan(true);
                                 }
 
-                                // "Numériser" primary Windows Accent button
                                 let scan_label = if self.config.append_pages_mode
                                     && self.pages.iter().any(|p| !p.is_preview_only)
                                 {
-                                    "📄+ Numériser"
+                                    t.add_scan_btn
                                 } else {
-                                    "📠  Numériser"
+                                    t.scan_btn
                                 };
                                 let scan_btn = egui::Button::new(
                                     RichText::new(scan_label)
-                                        .size(14.0)
+                                        .size(13.5)
                                         .strong()
                                         .color(pal.accent_text),
                                 )
@@ -459,12 +587,57 @@ impl RscanApp {
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(5));
 
+                                if ui.add(scan_btn).clicked() {
+                                    self.trigger_scan(false);
+                                }
+                            });
+
+                            // Assisted ID Card (Front + Back on 1 A4) button
+                            let id_active = !matches!(self.id_card_flow, IdCardFlow::Inactive);
+                            let id_btn = egui::Button::new(
+                                RichText::new(t.id_card_btn).size(12.5).color(if id_active {
+                                    pal.accent_text
+                                } else {
+                                    pal.text_primary
+                                }),
+                            )
+                            .min_size(Vec2::new(avail_w, 30.0))
+                            .fill(if id_active { pal.accent } else { pal.input_bg })
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(5));
+
+                            if ui.add(id_btn).on_hover_text(t.id_card_tip).clicked() {
+                                self.id_card_flow = if id_active {
+                                    IdCardFlow::Inactive
+                                } else {
+                                    IdCardFlow::WaitingForFront
+                                };
+                            }
+                        });
+
+                        // Version & manual update check footer
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.0)
+                                    .color(pal.text_secondary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = match self.manual_update_status {
+                                    ManualUpdateStatus::Idle => t.check_updates_btn,
+                                    ManualUpdateStatus::Checking => t.checking_updates,
+                                    ManualUpdateStatus::UpToDate => t.up_to_date,
+                                };
                                 if ui
-                                    .add(scan_btn)
-                                    .on_hover_text("Lancer la numérisation haute qualité")
+                                    .add_enabled(
+                                        self.manual_update_status != ManualUpdateStatus::Checking,
+                                        egui::Button::new(RichText::new(label).size(11.0))
+                                            .frame(false),
+                                    )
                                     .clicked()
                                 {
-                                    self.trigger_scan(false);
+                                    self.manual_update_status = ManualUpdateStatus::Checking;
+                                    self.updater.check_for_updates();
                                 }
                             });
                         });
@@ -475,18 +648,18 @@ impl RscanApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::NONE
-                            .inner_margin(Margin::symmetric(20, 18))
+                            .inner_margin(Margin::symmetric(18, 16))
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 10.0;
+                                ui.spacing_mut().item_spacing.y = 9.0;
 
-                                // App / Scanner Header
+                                // Header
                                 ui.horizontal(|ui| {
                                     draw_mini_scanner_badge(ui, pal);
                                     ui.add_space(4.0);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
                                         ui.label(
-                                            RichText::new("Scanner")
+                                            RichText::new(t.app_header)
                                                 .size(20.0)
                                                 .strong()
                                                 .color(pal.text_primary),
@@ -494,11 +667,11 @@ impl RscanApp {
                                         let real_count =
                                             self.devices.iter().filter(|d| !d.is_virtual).count();
                                         let sub = if self.is_loading_devices {
-                                            "Recherche d'imprimantes…".to_string()
+                                            t.searching_scanners.to_string()
                                         } else if real_count > 0 {
-                                            format!("{real_count} scanner(s) détecté(s)")
+                                            format!("{real_count} {}", t.scanners_detected_suffix)
                                         } else {
-                                            "Aucun scanner physique détecté".to_string()
+                                            t.no_physical_scanner.to_string()
                                         };
                                         ui.label(
                                             RichText::new(sub)
@@ -514,7 +687,7 @@ impl RscanApp {
                                         .min_size(Vec2::new(32.0, 32.0));
                                         if ui
                                             .add_enabled(!self.is_loading_devices, refresh_btn)
-                                            .on_hover_text("Actualiser la liste des imprimantes et scanners")
+                                            .on_hover_text(t.refresh_scanners_tip)
                                             .clicked()
                                         {
                                             self.is_loading_devices = true;
@@ -523,12 +696,12 @@ impl RscanApp {
                                     });
                                 });
 
-                                // Scanner selection dropdown
+                                // Scanner selector
                                 let current_dev_name = self
                                     .devices
                                     .get(self.selected_device_idx)
                                     .map(|d| d.name.as_str())
-                                    .unwrap_or("Chargement…");
+                                    .unwrap_or(t.loading);
 
                                 let full_w = ui.available_width();
                                 egui::ComboBox::from_id_salt("scanner_device_combo")
@@ -550,36 +723,25 @@ impl RscanApp {
                                         }
                                     });
 
-                                ui.add_space(4.0);
-
-                                // Quick Profiles section
+                                // Quick Profiles
                                 ui.horizontal(|ui| {
-                                    field_label(ui, "Profil rapide", pal);
+                                    field_label(ui, t.quick_profile, pal);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(sel_idx) = self.config.selected_profile {
                                             if self.config.profiles.len() > 1
-                                                && ui
-                                                    .small_button("🗑")
-                                                    .on_hover_text("Supprimer ce profil")
-                                                    .clicked()
+                                                && ui.small_button("🗑").clicked()
                                             {
                                                 self.config.profiles.remove(sel_idx);
                                                 self.config.selected_profile = None;
                                                 self.config.save();
                                             }
                                         }
-                                        if ui
-                                            .small_button("+ Enregistrer")
-                                            .on_hover_text(
-                                                "Enregistrer les réglages actuels comme nouveau profil rapide",
-                                            )
-                                            .clicked()
-                                        {
+                                        if ui.small_button(t.save_profile_btn).clicked() {
                                             self.show_save_profile_popup =
                                                 !self.show_save_profile_popup;
                                             if self.new_profile_name.is_empty() {
                                                 self.new_profile_name = format!(
-                                                    "{} ({} PPP)",
+                                                    "{} ({} DPI)",
                                                     self.config.settings.file_format.label(),
                                                     self.config.settings.dpi
                                                 );
@@ -593,13 +755,13 @@ impl RscanApp {
                                     .selected_profile
                                     .and_then(|i| self.config.profiles.get(i))
                                     .map(|p| p.name.as_str())
-                                    .unwrap_or("Personnalisé");
+                                    .unwrap_or(t.custom_profile);
 
                                 let mut profile_to_apply: Option<usize> = None;
                                 egui::ComboBox::from_id_salt("profile_combo")
                                     .width(full_w)
                                     .selected_text(
-                                        RichText::new(selected_profile_title).size(13.5),
+                                        RichText::new(selected_profile_title).size(13.0),
                                     )
                                     .show_ui(ui, |ui| {
                                         for (i, prof) in self.config.profiles.iter().enumerate() {
@@ -631,7 +793,7 @@ impl RscanApp {
                                         .inner_margin(Margin::same(10))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                RichText::new("Nom du nouveau profil :")
+                                                RichText::new(t.new_profile_prompt)
                                                     .size(12.0)
                                                     .color(pal.text_secondary),
                                             );
@@ -642,7 +804,7 @@ impl RscanApp {
                                                 .desired_width(f32::INFINITY),
                                             );
                                             ui.horizontal(|ui| {
-                                                if ui.button("Créer").clicked() {
+                                                if ui.button(t.create_btn).clicked() {
                                                     let trimmed =
                                                         self.new_profile_name.trim().to_string();
                                                     if !trimmed.is_empty() {
@@ -657,7 +819,7 @@ impl RscanApp {
                                                         self.show_save_profile_popup = false;
                                                     }
                                                 }
-                                                if ui.button("Annuler").clicked() {
+                                                if ui.button(t.cancel_btn).clicked() {
                                                     self.show_save_profile_popup = false;
                                                 }
                                             });
@@ -666,10 +828,10 @@ impl RscanApp {
 
                                 ui.separator();
 
-                                // Core Windows Scan fields: Source & Type de fichier
                                 let mut settings_changed = false;
 
-                                field_label(ui, "Source", pal);
+                                // Source
+                                field_label(ui, t.source_label, pal);
                                 let (can_feeder, can_duplex) = self
                                     .devices
                                     .get(self.selected_device_idx)
@@ -678,7 +840,7 @@ impl RscanApp {
                                 egui::ComboBox::from_id_salt("source_combo")
                                     .width(full_w)
                                     .selected_text(
-                                        RichText::new(self.config.settings.source.label())
+                                        RichText::new(self.config.settings.source.label(lang))
                                             .size(13.5),
                                     )
                                     .show_ui(ui, |ui| {
@@ -693,7 +855,7 @@ impl RscanApp {
                                                     .selectable_value(
                                                         &mut self.config.settings.source,
                                                         src,
-                                                        src.label(),
+                                                        src.label(lang),
                                                     )
                                                     .changed()
                                             {
@@ -702,7 +864,8 @@ impl RscanApp {
                                         }
                                     });
 
-                                field_label(ui, "Type de fichier", pal);
+                                // File Type
+                                field_label(ui, t.file_type_label, pal);
                                 egui::ComboBox::from_id_salt("filetype_combo")
                                     .width(full_w)
                                     .selected_text(
@@ -724,17 +887,81 @@ impl RscanApp {
                                         }
                                     });
 
-                                // Multi-page workflow toggle (super convenient for multi-page PDF assembly from flatbed!)
+                                // PDF Compression & OCR options when PDF is selected
+                                if self.config.settings.file_format == FileFormat::Pdf {
+                                    ui.horizontal(|ui| {
+                                        field_label(ui, t.pdf_quality_label, pal);
+                                        if !self.pages.is_empty() {
+                                            let kb = estimate_export_size_kb(
+                                                &self.pages,
+                                                FileFormat::Pdf,
+                                                self.config.pdf_quality,
+                                            );
+                                            let sz = if kb >= 1024 {
+                                                format!("~{:.1} Mo", kb as f64 / 1024.0)
+                                            } else {
+                                                format!("~{kb} Ko")
+                                            };
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}: {sz}",
+                                                            t.est_size_label
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.text_secondary),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                    egui::ComboBox::from_id_salt("pdf_quality_combo")
+                                        .width(full_w)
+                                        .selected_text(
+                                            RichText::new(self.config.pdf_quality.label(lang))
+                                                .size(13.0),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for q in PdfQuality::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.config.pdf_quality,
+                                                        q,
+                                                        q.label(lang),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.config.save();
+                                                }
+                                            }
+                                        });
+
+                                    let mut ocr = self.config.ocr_enabled;
+                                    if ui
+                                        .checkbox(
+                                            &mut ocr,
+                                            RichText::new(t.ocr_checkbox)
+                                                .size(12.5)
+                                                .color(pal.text_primary),
+                                        )
+                                        .on_hover_text(t.ocr_tip)
+                                        .changed()
+                                    {
+                                        self.config.ocr_enabled = ocr;
+                                        self.config.save();
+                                    }
+                                }
+
+                                // Multi-page & Ask Save As toggles
                                 let mut append_mode = self.config.append_pages_mode;
                                 if ui
                                     .checkbox(
                                         &mut append_mode,
-                                        RichText::new("Assembler plusieurs pages avant d'enregistrer")
+                                        RichText::new(t.append_pages_checkbox)
                                             .size(12.5)
                                             .color(pal.text_primary),
-                                    )
-                                    .on_hover_text(
-                                        "Activé : chaque numérisation s'ajoute au document en cours pour recadrer, pivoter ou combiner en un seul PDF multi-pages.\nDésactivé : enregistre immédiatement chaque numérisation sur le disque.",
                                     )
                                     .changed()
                                 {
@@ -742,12 +969,26 @@ impl RscanApp {
                                     self.config.save();
                                 }
 
-                                // Mode de couleur & Résolution (PPP)
-                                field_label(ui, "Mode de couleur", pal);
+                                let mut ask_save = self.config.ask_save_as;
+                                if ui
+                                    .checkbox(
+                                        &mut ask_save,
+                                        RichText::new(t.ask_save_as_checkbox)
+                                            .size(12.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.ask_save_as = ask_save;
+                                    self.config.save();
+                                }
+
+                                // Color mode & DPI
+                                field_label(ui, t.color_mode_label, pal);
                                 egui::ComboBox::from_id_salt("colormode_combo")
                                     .width(full_w)
                                     .selected_text(
-                                        RichText::new(self.config.settings.color_mode.label())
+                                        RichText::new(self.config.settings.color_mode.label(lang))
                                             .size(13.5),
                                     )
                                     .show_ui(ui, |ui| {
@@ -756,7 +997,7 @@ impl RscanApp {
                                                 .selectable_value(
                                                     &mut self.config.settings.color_mode,
                                                     cm,
-                                                    cm.label(),
+                                                    cm.label(lang),
                                                 )
                                                 .changed()
                                             {
@@ -765,7 +1006,7 @@ impl RscanApp {
                                         }
                                     });
 
-                                field_label(ui, "Résolution (PPP)", pal);
+                                field_label(ui, t.resolution_label, pal);
                                 let default_dpis = [75u32, 100, 150, 200, 300, 600, 1200];
                                 let dpis: &[u32] = self
                                     .devices
@@ -776,7 +1017,7 @@ impl RscanApp {
                                 egui::ComboBox::from_id_salt("dpi_combo")
                                     .width(full_w)
                                     .selected_text(
-                                        RichText::new(format!("{} PPP", self.config.settings.dpi))
+                                        RichText::new(format!("{} DPI", self.config.settings.dpi))
                                             .size(13.5),
                                     )
                                     .show_ui(ui, |ui| {
@@ -785,7 +1026,7 @@ impl RscanApp {
                                                 .selectable_value(
                                                     &mut self.config.settings.dpi,
                                                     dpi,
-                                                    format!("{dpi} PPP"),
+                                                    format!("{dpi} DPI"),
                                                 )
                                                 .changed()
                                             {
@@ -794,12 +1035,12 @@ impl RscanApp {
                                         }
                                     });
 
-                                // Windows Scan iconic "Afficher plus" / "Afficher moins" link
+                                // Collapsible "Afficher plus"
                                 ui.add_space(2.0);
                                 let toggle_label = if self.config.show_more {
-                                    "▴ Afficher moins"
+                                    t.show_less
                                 } else {
-                                    "▾ Afficher plus"
+                                    t.show_more
                                 };
                                 if ui
                                     .add(
@@ -820,12 +1061,14 @@ impl RscanApp {
                                 if self.config.show_more {
                                     ui.add_space(2.0);
 
-                                    field_label(ui, "Taille du papier", pal);
+                                    field_label(ui, t.paper_size_label, pal);
                                     egui::ComboBox::from_id_salt("papersize_combo")
                                         .width(full_w)
                                         .selected_text(
-                                            RichText::new(self.config.settings.paper_size.label())
-                                                .size(13.5),
+                                            RichText::new(
+                                                self.config.settings.paper_size.label(lang),
+                                            )
+                                            .size(13.0),
                                         )
                                         .show_ui(ui, |ui| {
                                             for ps in PaperSize::ALL {
@@ -833,7 +1076,7 @@ impl RscanApp {
                                                     .selectable_value(
                                                         &mut self.config.settings.paper_size,
                                                         ps,
-                                                        ps.label(),
+                                                        ps.label(lang),
                                                     )
                                                     .changed()
                                                 {
@@ -842,9 +1085,9 @@ impl RscanApp {
                                             }
                                         });
 
-                                    // Brightness slider
+                                    // Brightness
                                     ui.horizontal(|ui| {
-                                        field_label(ui, "Luminosité", pal);
+                                        field_label(ui, t.brightness_label, pal);
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
@@ -878,9 +1121,9 @@ impl RscanApp {
                                         settings_changed = true;
                                     }
 
-                                    // Contrast slider
+                                    // Contrast
                                     ui.horizontal(|ui| {
-                                        field_label(ui, "Contraste", pal);
+                                        field_label(ui, t.contrast_label, pal);
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
@@ -915,22 +1158,21 @@ impl RscanApp {
                                     }
 
                                     // File name prefix
-                                    field_label(ui, "Nom du fichier", pal);
+                                    field_label(ui, t.file_prefix_label, pal);
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(
                                                 &mut self.config.file_prefix,
                                             )
-                                            .desired_width(full_w)
-                                            .hint_text("Numérisation"),
+                                            .desired_width(full_w),
                                         )
                                         .changed()
                                     {
                                         self.config.save();
                                     }
 
-                                    // Destination folder ("Enregistrer le fichier dans")
-                                    field_label(ui, "Enregistrer le fichier dans", pal);
+                                    // Destination folder + recent 5 folders
+                                    field_label(ui, t.save_folder_label, pal);
                                     let folder_display =
                                         self.config.output_folder.to_string_lossy().to_string();
                                     ui.label(
@@ -939,26 +1181,87 @@ impl RscanApp {
                                             .color(pal.text_secondary),
                                     );
                                     ui.horizontal(|ui| {
-                                        if ui.button("📁 Choisir un dossier…").clicked() {
+                                        if ui.button(t.choose_folder_btn).clicked() {
                                             if let Some(chosen) =
                                                 pick_folder_dialog(&self.config.output_folder)
                                             {
-                                                self.config.output_folder = chosen;
+                                                self.config.output_folder = chosen.clone();
+                                                self.config.push_recent_folder(chosen);
                                                 self.config.save();
                                             }
                                         }
-                                        if ui
-                                            .button("↗ Ouvrir")
-                                            .on_hover_text(
-                                                "Ouvrir le dossier des numérisations dans l'Explorateur Windows",
-                                            )
-                                            .clicked()
-                                        {
+                                        if ui.button(t.open_folder_short).clicked() {
                                             let _ =
                                                 std::fs::create_dir_all(&self.config.output_folder);
                                             open_file_in_windows(&self.config.output_folder);
                                         }
                                     });
+
+                                    if !self.config.recent_folders.is_empty() {
+                                        let mut picked_recent: Option<PathBuf> = None;
+                                        egui::ComboBox::from_id_salt("recent_folders_combo")
+                                            .width(full_w)
+                                            .selected_text(
+                                                RichText::new(t.recent_folders_label).size(12.0),
+                                            )
+                                            .show_ui(ui, |ui| {
+                                                for rf in &self.config.recent_folders {
+                                                    let lbl = rf.to_string_lossy().to_string();
+                                                    if ui
+                                                        .selectable_label(
+                                                            rf == &self.config.output_folder,
+                                                            lbl,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked_recent = Some(rf.clone());
+                                                    }
+                                                }
+                                            });
+                                        if let Some(rf) = picked_recent {
+                                            self.config.output_folder = rf;
+                                            self.config.save();
+                                        }
+                                    }
+
+                                    ui.separator();
+
+                                    // Language selector (FR / EN / ES / DE)
+                                    field_label(ui, t.language_label, pal);
+                                    let mut chosen_lang = self.config.language;
+                                    egui::ComboBox::from_id_salt("language_combo")
+                                        .width(full_w)
+                                        .selected_text(
+                                            RichText::new(chosen_lang.native_name()).size(13.0),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for l in Language::ALL {
+                                                ui.selectable_value(
+                                                    &mut chosen_lang,
+                                                    l,
+                                                    l.native_name(),
+                                                );
+                                            }
+                                        });
+                                    if chosen_lang != self.config.language {
+                                        self.config.language = chosen_lang;
+                                        self.config.save();
+                                    }
+
+                                    // Startup update check toggle
+                                    let mut chk_upd = self.config.check_updates_on_startup;
+                                    if ui
+                                        .checkbox(
+                                            &mut chk_upd,
+                                            RichText::new(t.check_updates_startup)
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.check_updates_on_startup = chk_upd;
+                                        self.config.save();
+                                    }
                                 }
 
                                 if settings_changed {
@@ -970,58 +1273,225 @@ impl RscanApp {
             });
     }
 
+    fn render_right_thumbnails_panel(&mut self, ctx: &egui::Context) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let pal = self.palette;
+        let t = tr(self.config.language);
+
+        egui::SidePanel::right("pages_thumbnail_panel")
+            .resizable(false)
+            .exact_width(142.0)
+            .frame(
+                Frame::NONE
+                    .fill(pal.sidebar_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.divider)),
+            )
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} ({})", t.pages_panel_title, self.pages.len()))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if self.pages.len() > 1
+                                    && ui
+                                        .small_button("🗑")
+                                        .on_hover_text(t.clear_all)
+                                        .clicked()
+                                {
+                                    self.pages.clear();
+                                    self.current_page_idx = 0;
+                                    self.cached_texture = None;
+                                    self.thumb_cache.clear();
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        let mut select_idx: Option<usize> = None;
+                        let mut swap_indices: Option<(usize, usize)> = None;
+                        let mut remove_idx: Option<usize> = None;
+                        let total = self.pages.len();
+
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
+                                for idx in 0..total {
+                                    let is_selected = idx == self.current_page_idx;
+                                    let thumb_tex = Self::ensure_thumb_texture(
+                                        &mut self.thumb_cache,
+                                        ctx,
+                                        &self.pages[idx],
+                                    );
+                                    let (ow, oh) = self.pages[idx].oriented_dimensions();
+                                    let aspect = (ow as f32 / oh.max(1) as f32).clamp(0.45, 1.8);
+                                    let disp_w = 104.0_f32;
+                                    let disp_h = (disp_w / aspect).clamp(62.0, 138.0);
+
+                                    let border_col = if is_selected { pal.accent } else { pal.border };
+                                    let border_w = if is_selected { 2.0_f32 } else { 1.0_f32 };
+
+                                    Frame::NONE
+                                        .fill(pal.card_bg)
+                                        .stroke(Stroke::new(border_w, border_col))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.vertical_centered(|ui| {
+                                                let img_resp = ui
+                                                    .add(
+                                                        egui::Image::new((
+                                                            thumb_tex.id(),
+                                                            Vec2::new(disp_w, disp_h),
+                                                        ))
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if img_resp.clicked() {
+                                                    select_idx = Some(idx);
+                                                }
+
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("#{}", idx + 1))
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(if is_selected {
+                                                                pal.accent
+                                                            } else {
+                                                                pal.text_secondary
+                                                            }),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui.small_button("✕").clicked() {
+                                                                remove_idx = Some(idx);
+                                                            }
+                                                            if idx + 1 < total
+                                                                && ui.small_button("▼").clicked()
+                                                            {
+                                                                swap_indices = Some((idx, idx + 1));
+                                                            }
+                                                            if idx > 0
+                                                                && ui.small_button("▲").clicked()
+                                                            {
+                                                                swap_indices = Some((idx, idx - 1));
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        });
+                                }
+                            });
+
+                        if let Some(i) = select_idx {
+                            self.current_page_idx = i;
+                            self.reset_view();
+                        }
+                        if let Some((a, b)) = swap_indices {
+                            self.pages.swap(a, b);
+                            if self.current_page_idx == a {
+                                self.current_page_idx = b;
+                            } else if self.current_page_idx == b {
+                                self.current_page_idx = a;
+                            }
+                        }
+                        if let Some(i) = remove_idx {
+                            self.pages.remove(i);
+                            if self.current_page_idx >= self.pages.len() {
+                                self.current_page_idx = self.pages.len().saturating_sub(1);
+                            }
+                            self.cached_texture = None;
+                        }
+                    });
+            });
+    }
+
     fn render_right_workspace(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
+        let t = tr(self.config.language);
+
+        // Accept drag & drop image files anywhere on the window
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped_paths.is_empty() && !self.is_scanning {
+            self.import_image_paths(dropped_paths);
+        }
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.canvas_bg))
             .show(ctx, |ui| {
-                // Top command toolbar (clean Fluent bar for Rotation, Reset Crop, Multi-page controls, Save, and Theme)
+                // Top command toolbar
                 egui::TopBottomPanel::top("preview_top_toolbar")
                     .resizable(false)
                     .frame(
                         Frame::NONE
                             .fill(pal.toolbar_bg)
-                            .inner_margin(Margin::symmetric(16, 8))
+                            .inner_margin(Margin::symmetric(12, 8))
                             .stroke(Stroke::new(1.0_f32, pal.divider)),
                     )
                     .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                             let has_page = !self.pages.is_empty();
 
                             ui.add_enabled_ui(has_page && !self.is_scanning, |ui| {
-                                if ui
-                                    .button("↺ Pivoter gauche")
-                                    .on_hover_text("Pivoter la page de 90° vers la gauche")
-                                    .clicked()
-                                {
+                                if ui.button(t.rotate_left).clicked() {
                                     if let Some(p) = self.pages.get_mut(self.current_page_idx) {
                                         p.rotation_steps = (p.rotation_steps + 3) % 4;
                                         self.cached_texture = None;
                                     }
                                 }
-                                if ui
-                                    .button("↻ Pivoter droite")
-                                    .on_hover_text("Pivoter la page de 90° vers la droite")
-                                    .clicked()
-                                {
+                                if ui.button(t.rotate_right).clicked() {
                                     if let Some(p) = self.pages.get_mut(self.current_page_idx) {
                                         p.rotation_steps = (p.rotation_steps + 1) % 4;
                                         self.cached_texture = None;
                                     }
                                 }
 
+                                // Auto-Crop
+                                if ui.button(t.auto_crop).clicked() {
+                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
+                                        let oriented = p.rotated_image();
+                                        p.crop = auto_crop_rect(&oriented);
+                                    }
+                                }
+
+                                // Auto-Deskew
+                                if ui.button(t.deskew).clicked() {
+                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
+                                        let (fixed, deg) = auto_deskew(&p.original);
+                                        if deg.abs() >= 0.24 {
+                                            p.original = fixed;
+                                            p.revision = p.revision.wrapping_add(1);
+                                            self.cached_texture = None;
+                                        }
+                                    }
+                                }
+
+                                // Reset Crop
                                 let has_custom_crop = self
                                     .pages
                                     .get(self.current_page_idx)
                                     .map(|p| !p.crop.is_full())
                                     .unwrap_or(false);
                                 if ui
-                                    .add_enabled(
-                                        has_custom_crop,
-                                        egui::Button::new("⬚ Pleine page"),
-                                    )
-                                    .on_hover_text("Réinitialiser le cadre de recadrage")
+                                    .add_enabled(has_custom_crop, egui::Button::new(t.full_page))
                                     .clicked()
                                 {
                                     if let Some(p) = self.pages.get_mut(self.current_page_idx) {
@@ -1029,7 +1499,7 @@ impl RscanApp {
                                     }
                                 }
 
-                                // Live background whitening toggle in toolbar
+                                // Background Whitening toggle + slider
                                 let current_whiten = self
                                     .pages
                                     .get(self.current_page_idx)
@@ -1037,9 +1507,9 @@ impl RscanApp {
                                     .unwrap_or(false);
                                 let whiten_btn = egui::Button::new(
                                     RichText::new(if current_whiten {
-                                        "✨ Fond blanchi"
+                                        t.whiten_on
                                     } else {
-                                        "✨ Blanchir le fond"
+                                        t.whiten_off
                                     })
                                     .color(if current_whiten {
                                         pal.accent_text
@@ -1052,16 +1522,11 @@ impl RscanApp {
                                 } else {
                                     pal.input_bg
                                 });
-                                if ui
-                                    .add(whiten_btn)
-                                    .on_hover_text(
-                                        "Blanchir le fond gris/jaune du document scanné tout en gardant le texte net",
-                                    )
-                                    .clicked()
-                                {
+                                if ui.add(whiten_btn).clicked() {
                                     let strength = self.config.whiten_strength.max(20);
                                     if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.whiten_level = if p.whiten_level > 0 { 0 } else { strength };
+                                        p.whiten_level =
+                                            if p.whiten_level > 0 { 0 } else { strength };
                                         self.cached_texture = None;
                                     }
                                 }
@@ -1077,7 +1542,6 @@ impl RscanApp {
                                                 .show_value(false)
                                                 .trailing_fill(true),
                                         )
-                                        .on_hover_text("Intensité du blanchiment du fond")
                                         .changed()
                                     {
                                         if let Some(p) = self.pages.get_mut(self.current_page_idx) {
@@ -1087,94 +1551,92 @@ impl RscanApp {
                                         self.config.whiten_strength = lvl;
                                     }
                                 }
+
+                                // Crisp Document Text mode
+                                let is_enhanced = self
+                                    .pages
+                                    .get(self.current_page_idx)
+                                    .map(|p| p.enhance_text)
+                                    .unwrap_or(false);
+                                let crisp_btn = egui::Button::new(
+                                    RichText::new(t.enhance_text).color(if is_enhanced {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                                )
+                                .fill(if is_enhanced {
+                                    pal.accent
+                                } else {
+                                    pal.input_bg
+                                });
+                                if ui.add(crisp_btn).clicked() {
+                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
+                                        p.enhance_text = !p.enhance_text;
+                                        self.cached_texture = None;
+                                    }
+                                }
+
+                                // Copy to Windows Clipboard
+                                if ui.button(t.copy_clipboard).clicked() {
+                                    if let Some(p) = self.pages.get(self.current_page_idx) {
+                                        let final_img = p.final_processed_image();
+                                        match copy_image_to_clipboard(&final_img) {
+                                            Ok(()) => {
+                                                self.toast = Some(ToastBanner {
+                                                    title: t.copied_toast.to_string(),
+                                                    saved_path: None,
+                                                    created_at: Instant::now(),
+                                                });
+                                            }
+                                            Err(err) => {
+                                                self.error_banner = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
                             });
 
-                            if !self.pages.is_empty() {
-                                ui.separator();
-
-                                // Multi-page navigation & delete controls
-                                let total = self.pages.len();
-                                if total > 1 {
-                                    if ui
-                                        .add_enabled(
-                                            self.current_page_idx > 0,
-                                            egui::Button::new("◀"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.current_page_idx -= 1;
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Page {} / {}",
-                                            self.current_page_idx + 1,
-                                            total
-                                        ))
-                                        .size(13.0)
-                                        .strong(),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            self.current_page_idx + 1 < total,
-                                            egui::Button::new("▶"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.current_page_idx += 1;
-                                    }
-                                } else if self.pages[0].is_preview_only {
-                                    ui.label(
-                                        RichText::new("Mode Aperçu — ajustez le recadrage puis cliquez sur Numériser")
-                                            .size(12.5)
-                                            .color(pal.text_secondary),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("1 page prête")
-                                            .size(12.5)
-                                            .color(pal.text_secondary),
-                                    );
-                                }
-
-                                if ui
-                                    .button("🗑")
-                                    .on_hover_text("Supprimer la page affichée")
-                                    .clicked()
-                                {
-                                    self.pages.remove(self.current_page_idx);
-                                    if self.current_page_idx >= self.pages.len() {
-                                        self.current_page_idx = self.pages.len().saturating_sub(1);
-                                    }
-                                    self.cached_texture = None;
-                                }
-
-                                if self.pages.len() > 1
-                                    && ui
-                                        .button("Tout effacer")
-                                        .on_hover_text("Vider toutes les pages en attente")
-                                        .clicked()
-                                {
-                                    self.pages.clear();
-                                    self.current_page_idx = 0;
-                                    self.cached_texture = None;
+                            // Import existing images button (always enabled when not scanning)
+                            if ui
+                                .add_enabled(!self.is_scanning, egui::Button::new(t.import_btn))
+                                .clicked()
+                            {
+                                let picked = pick_image_files_dialog(&self.config.output_folder);
+                                if !picked.is_empty() {
+                                    self.import_image_paths(picked);
                                 }
                             }
 
-                            // Right side of toolbar: Save button (when assembling pages) + Theme Switcher
+                            // Zoom controls when a page is loaded
+                            if has_page {
+                                ui.separator();
+                                if ui.small_button("−").clicked() {
+                                    self.zoom = (self.zoom / 1.25).clamp(0.5, 4.0);
+                                }
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                                if ui.small_button("+").clicked() {
+                                    self.zoom = (self.zoom * 1.25).clamp(0.5, 4.0);
+                                }
+                                if (self.zoom - 1.0).abs() > 0.02 || self.pan.length() > 1.0 {
+                                    if ui.small_button(t.zoom_fit).clicked() {
+                                        self.reset_view();
+                                    }
+                                }
+                            }
+
+                            // Right side: Save button + Theme toggle
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                // Theme switcher button
                                 let theme_icon = match self.config.theme {
-                                    ThemePreference::System => "🌓 Système",
-                                    ThemePreference::Light => "☀ Clair",
-                                    ThemePreference::Dark => "🌙 Sombre",
+                                    ThemePreference::System => t.theme_system,
+                                    ThemePreference::Light => t.theme_light,
+                                    ThemePreference::Dark => t.theme_dark,
                                 };
-                                if ui
-                                    .button(RichText::new(theme_icon).size(12.5))
-                                    .on_hover_text(
-                                        "Changer le thème d'affichage (Système Windows / Clair / Sombre)",
-                                    )
-                                    .clicked()
-                                {
+                                if ui.button(RichText::new(theme_icon).size(12.5)).clicked() {
                                     self.config.theme = match self.config.theme {
                                         ThemePreference::System => ThemePreference::Light,
                                         ThemePreference::Light => ThemePreference::Dark,
@@ -1183,11 +1645,10 @@ impl RscanApp {
                                     self.config.save();
                                 }
 
-                                // Explicit "Enregistrer (PDF/JPG/...)" button whenever pages are ready
-                                let has_exportable = !self.pages.is_empty() && !self.is_scanning;
-                                if has_exportable {
+                                if has_page && !self.is_scanning {
                                     let save_label = format!(
-                                        "💾 Enregistrer en {}",
+                                        "{} {}",
+                                        t.save_as_btn_prefix,
                                         self.config.settings.file_format.label()
                                     );
                                     let save_btn = egui::Button::new(
@@ -1200,14 +1661,7 @@ impl RscanApp {
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(5));
 
-                                    if ui
-                                        .add(save_btn)
-                                        .on_hover_text(format!(
-                                            "Enregistrer dans {}",
-                                            self.config.output_folder.display()
-                                        ))
-                                        .clicked()
-                                    {
+                                    if ui.add(save_btn).clicked() {
                                         self.save_document_now();
                                     }
                                 }
@@ -1215,7 +1669,69 @@ impl RscanApp {
                         });
                     });
 
-                // GitHub update banner if a newer release is available
+                // Assisted ID Card Mode Banner
+                let mut trigger_id_back = false;
+                let mut cancel_id_mode = false;
+                if !matches!(self.id_card_flow, IdCardFlow::Inactive) {
+                    Frame::NONE
+                        .fill(if pal.is_dark {
+                            Color32::from_rgb(35, 52, 42)
+                        } else {
+                            Color32::from_rgb(228, 247, 232)
+                        })
+                        .inner_margin(Margin::symmetric(16, 9))
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                match &self.id_card_flow {
+                                    IdCardFlow::WaitingForFront => {
+                                        ui.label(
+                                            RichText::new(t.id_card_step1_banner)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        );
+                                    }
+                                    IdCardFlow::WaitingForBack(_) => {
+                                        ui.label(
+                                            RichText::new(t.id_card_step2_banner)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.is_scanning,
+                                                egui::Button::new(
+                                                    RichText::new(t.id_card_scan_back_btn)
+                                                        .strong()
+                                                        .color(pal.accent_text),
+                                                )
+                                                .fill(pal.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_id_back = true;
+                                        }
+                                    }
+                                    IdCardFlow::Inactive => {}
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button(t.cancel_btn).clicked() {
+                                        cancel_id_mode = true;
+                                    }
+                                });
+                            });
+                        });
+                }
+                if cancel_id_mode {
+                    self.id_card_flow = IdCardFlow::Inactive;
+                }
+                if trigger_id_back {
+                    self.trigger_scan(false);
+                }
+
+                // GitHub Update Banner
                 let mut start_update_dl: Option<UpdateInfo> = None;
                 let mut open_update_url: Option<String> = None;
                 let mut dismiss_update = false;
@@ -1233,9 +1749,8 @@ impl RscanApp {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "🚀 Nouvelle version {} disponible (actuelle : {})",
-                                            info.tag_name,
-                                            env!("CARGO_PKG_VERSION")
+                                            "🚀 {} {}",
+                                            t.update_available, info.tag_name
                                         ))
                                         .size(13.0)
                                         .strong()
@@ -1243,13 +1758,13 @@ impl RscanApp {
                                     );
                                     if self.is_downloading_update {
                                         ui.label(
-                                            RichText::new("Téléchargement…")
+                                            RichText::new(t.downloading_update)
                                                 .size(12.5)
                                                 .color(pal.text_secondary),
                                         );
                                     } else if info.installer_url.is_some() {
                                         let dl_btn = egui::Button::new(
-                                            RichText::new("Mettre à jour")
+                                            RichText::new(t.update_now_btn)
                                                 .size(12.5)
                                                 .strong()
                                                 .color(pal.accent_text),
@@ -1261,7 +1776,7 @@ impl RscanApp {
                                             start_update_dl = Some(info.clone());
                                         }
                                     }
-                                    if ui.button("Voir sur GitHub").clicked() {
+                                    if ui.button(t.view_github_btn).clicked() {
                                         open_update_url = Some(info.html_url.clone());
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1284,7 +1799,7 @@ impl RscanApp {
                     self.update_banner_dismissed = true;
                 }
 
-                // Error banner if any
+                // Error banner
                 let mut dismiss_error = false;
                 if let Some(err) = &self.error_banner {
                     Frame::NONE
@@ -1311,7 +1826,7 @@ impl RscanApp {
                     self.error_banner = None;
                 }
 
-                // Main interactive canvas area
+                // Main canvas
                 let canvas_rect = ui.available_rect_before_wrap();
                 if self.pages.is_empty() {
                     self.draw_empty_state(ui, canvas_rect);
@@ -1319,23 +1834,22 @@ impl RscanApp {
                     self.draw_page_and_crop_canvas(ctx, ui, canvas_rect);
                 }
 
-                // Active scanning overlay
                 if self.is_scanning {
                     self.draw_scanning_overlay(ui, canvas_rect);
                 }
 
-                // Toast notification banner at bottom-right when file is saved
                 self.draw_saved_toast(ui, canvas_rect);
             });
     }
 
     fn draw_empty_state(&self, ui: &mut egui::Ui, rect: Rect) {
         let pal = self.palette;
+        let t = tr(self.config.language);
         let painter = ui.painter_at(rect);
-        let center = rect.center() - Vec2::new(0.0, 22.0);
+        let center = rect.center() - Vec2::new(0.0, 26.0);
 
-        // Minimalist Windows Scan vector illustration (scanner lid + glass + sheet)
-        let icon_rect = Rect::from_center_size(center - Vec2::new(0.0, 36.0), Vec2::new(112.0, 88.0));
+        let icon_rect =
+            Rect::from_center_size(center - Vec2::new(0.0, 38.0), Vec2::new(112.0, 88.0));
         let stroke_col = if pal.is_dark {
             Color32::from_rgb(105, 112, 122)
         } else {
@@ -1347,7 +1861,6 @@ impl RscanApp {
             Color32::from_rgb(238, 242, 246)
         };
 
-        // Open scanner lid angled trapezoid / rounded card
         let base_rect = Rect::from_min_max(
             Pos2::new(icon_rect.left(), icon_rect.center().y - 4.0),
             Pos2::new(icon_rect.right(), icon_rect.bottom()),
@@ -1360,7 +1873,6 @@ impl RscanApp {
             StrokeKind::Inside,
         );
 
-        // Paper sheet resting on scanner glass
         let sheet_rect = Rect::from_center_size(
             Pos2::new(icon_rect.center().x, icon_rect.center().y - 12.0),
             Vec2::new(56.0, 66.0),
@@ -1373,7 +1885,6 @@ impl RscanApp {
             StrokeKind::Inside,
         );
 
-        // Text lines on sheet
         for i in 0..4 {
             let y = sheet_rect.top() + 15.0 + i as f32 * 11.0;
             let w = if i == 3 { 24.0 } else { 36.0 };
@@ -1386,7 +1897,6 @@ impl RscanApp {
             );
         }
 
-        // Glow scan bar across sheet
         let beam_y = sheet_rect.center().y + 3.0;
         painter.line_segment(
             [
@@ -1396,19 +1906,25 @@ impl RscanApp {
             Stroke::new(2.5_f32, pal.accent),
         );
 
-        // Instructional text matching Windows Scan
         painter.text(
-            center + Vec2::new(0.0, 34.0),
+            center + Vec2::new(0.0, 32.0),
             Align2::CENTER_TOP,
-            "Placez votre document dans le scanner",
+            t.empty_title,
             FontId::proportional(18.0),
             pal.text_primary,
         );
         painter.text(
-            center + Vec2::new(0.0, 62.0),
+            center + Vec2::new(0.0, 60.0),
             Align2::CENTER_TOP,
-            "Cliquez sur « Aperçu » pour cadrer la page, ou sur « Numériser » pour démarrer.",
+            t.empty_subtitle,
             FontId::proportional(13.5),
+            pal.text_secondary,
+        );
+        painter.text(
+            center + Vec2::new(0.0, 84.0),
+            Align2::CENTER_TOP,
+            t.empty_drop_hint,
+            FontId::proportional(12.0),
             pal.text_secondary,
         );
     }
@@ -1422,24 +1938,46 @@ impl RscanApp {
         };
 
         let pal = self.palette;
+        let t = tr(self.config.language);
         let (img_w, img_h) = page.oriented_dimensions();
         let current_crop = page.crop;
         let (mm_w, mm_h) = page.cropped_physical_mm();
         let dpi = page.dpi;
-
-        // Compute aspect-fit image rect with comfortable padding around document
-        let pad = 34.0;
-        let avail_w = (area.width() - pad * 2.0).max(80.0);
-        let avail_h = (area.height() - pad * 2.0 - 22.0).max(80.0);
-        let scale = (avail_w / img_w as f32).min(avail_h / img_h as f32);
-        let disp_size = Vec2::new(img_w as f32 * scale, img_h as f32 * scale);
-        let img_rect =
-            Rect::from_center_size(area.center() - Vec2::new(0.0, 8.0), disp_size);
+        let is_preview_only = page.is_preview_only;
 
         let response = ui.allocate_rect(area, Sense::click_and_drag());
+
+        // Ctrl + Mouse Wheel zoom
+        if response.hovered() {
+            let (ctrl, scroll_y) = ctx.input(|i| (i.modifiers.ctrl, i.smooth_scroll_delta.y));
+            if ctrl && scroll_y.abs() > 0.1 {
+                let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                self.zoom = (self.zoom * factor).clamp(0.5, 4.0);
+            }
+            // Middle or right mouse drag to pan
+            let (pan_btn, delta) = ctx.input(|i| {
+                (
+                    i.pointer.middle_down() || i.pointer.secondary_down(),
+                    i.pointer.delta(),
+                )
+            });
+            if pan_btn {
+                self.pan += delta;
+            }
+        }
+
+        let pad = 34.0;
+        let avail_w = (area.width() - pad * 2.0).max(80.0);
+        let avail_h = (area.height() - pad * 2.0 - 24.0).max(80.0);
+        let base_scale = (avail_w / img_w as f32).min(avail_h / img_h as f32);
+        let scale = base_scale * self.zoom;
+        let disp_size = Vec2::new(img_w as f32 * scale, img_h as f32 * scale);
+        let img_rect =
+            Rect::from_center_size(area.center() - Vec2::new(0.0, 8.0) + self.pan, disp_size);
+
         let painter = ui.painter_at(area);
 
-        // Soft drop shadow behind page
+        // Drop shadow
         let shadow_rect = img_rect.translate(Vec2::new(0.0, 4.0)).expand(2.0);
         painter.rect_filled(
             shadow_rect,
@@ -1447,7 +1985,6 @@ impl RscanApp {
             Color32::from_black_alpha(if pal.is_dark { 100 } else { 32 }),
         );
 
-        // Draw scanned page texture
         painter.image(
             tex.id(),
             img_rect,
@@ -1461,7 +1998,7 @@ impl RscanApp {
             StrokeKind::Outside,
         );
 
-        // Convert normalized CropRect <-> screen coordinates
+        // Crop overlay
         let crop_screen = Rect::from_min_max(
             Pos2::new(
                 img_rect.left() + current_crop.left * img_rect.width(),
@@ -1473,20 +2010,14 @@ impl RscanApp {
             ),
         );
 
-        // Darken the 4 regions outside `crop_screen`
         let mask_color = Color32::from_black_alpha(if pal.is_dark { 145 } else { 105 });
-        // Top band
         if crop_screen.top() > img_rect.top() {
             painter.rect_filled(
-                Rect::from_min_max(
-                    img_rect.min,
-                    Pos2::new(img_rect.right(), crop_screen.top()),
-                ),
+                Rect::from_min_max(img_rect.min, Pos2::new(img_rect.right(), crop_screen.top())),
                 CornerRadius::ZERO,
                 mask_color,
             );
         }
-        // Bottom band
         if crop_screen.bottom() < img_rect.bottom() {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -1497,7 +2028,6 @@ impl RscanApp {
                 mask_color,
             );
         }
-        // Left band
         if crop_screen.left() > img_rect.left() {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -1508,7 +2038,6 @@ impl RscanApp {
                 mask_color,
             );
         }
-        // Right band
         if crop_screen.right() < img_rect.right() {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -1520,7 +2049,6 @@ impl RscanApp {
             );
         }
 
-        // Rule-of-thirds guide lines while dragging or when cropped
         if self.active_drag.is_some() || !current_crop.is_full() {
             let guide_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(110));
             for step in [1.0 / 3.0, 2.0 / 3.0] {
@@ -1543,7 +2071,6 @@ impl RscanApp {
             }
         }
 
-        // Crisp Fluent accent border around crop area
         painter.rect_stroke(
             crop_screen,
             CornerRadius::ZERO,
@@ -1551,7 +2078,6 @@ impl RscanApp {
             StrokeKind::Inside,
         );
 
-        // 8 Interactive Crop Handles (4 corners + 4 midpoints, just like Windows Scan)
         let handles: [(CropDragHandle, Pos2, CursorIcon); 8] = [
             (
                 CropDragHandle::TopLeft,
@@ -1596,21 +2122,14 @@ impl RscanApp {
         ];
 
         for (_, pos, _) in &handles {
-            painter.circle(
-                *pos,
-                6.5,
-                Color32::WHITE,
-                Stroke::new(2.2_f32, pal.accent),
-            );
+            painter.circle(*pos, 6.5, Color32::WHITE, Stroke::new(2.2_f32, pal.accent));
         }
 
-        // Handle pointer interaction for dragging handles or moving crop box
         let pointer_pos = response.hover_pos().or_else(|| ctx.pointer_interact_pos());
         let hit_radius = 13.0;
 
         if !self.is_scanning {
             if let Some(pos) = pointer_pos {
-                // Set appropriate resize cursor on hover
                 if let Some((drag_kind, _, _)) = &self.active_drag {
                     ctx.set_cursor_icon(cursor_for_handle(*drag_kind));
                 } else if let Some((_, _, cursor)) =
@@ -1622,7 +2141,7 @@ impl RscanApp {
                 }
             }
 
-            if response.drag_started() {
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(pos) = ctx.pointer_interact_pos() {
                     if let Some((h_kind, _, _)) =
                         handles.iter().find(|(_, hp, _)| hp.distance(pos) <= hit_radius)
@@ -1634,7 +2153,7 @@ impl RscanApp {
                 }
             }
 
-            if response.dragged() {
+            if response.dragged_by(egui::PointerButton::Primary) {
                 if let (Some((kind, start_pos, start_crop)), Some(curr_pos)) =
                     (self.active_drag, ctx.pointer_interact_pos())
                 {
@@ -1696,26 +2215,32 @@ impl RscanApp {
             }
         }
 
-        // Dimensions caption pill below document
+        let status_prefix = if is_preview_only {
+            format!("{} • ", t.preview_mode_hint)
+        } else {
+            String::new()
+        };
         let info_text = format!(
-            "{:.0} × {:.0} mm  •  {} × {} px  •  {} PPP  (glissez les poignées bleues pour recadrer)",
+            "{status_prefix}{:.0} × {:.0} mm  •  {} × {} px  •  {} DPI  ({})",
             mm_w,
             mm_h,
             (img_w as f32 * current_crop.width_norm()).round() as u32,
             (img_h as f32 * current_crop.height_norm()).round() as u32,
-            dpi
+            dpi,
+            t.crop_hint
         );
         painter.text(
             Pos2::new(area.center().x, area.bottom() - 10.0),
             Align2::CENTER_BOTTOM,
             info_text,
-            FontId::proportional(12.0),
+            FontId::proportional(11.5),
             pal.text_secondary,
         );
     }
 
     fn draw_scanning_overlay(&mut self, ui: &mut egui::Ui, area: Rect) {
         let pal = self.palette;
+        let t = tr(self.config.language);
         let painter = ui.painter_at(area);
         painter.rect_filled(
             area,
@@ -1737,9 +2262,9 @@ impl RscanApp {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(if self.scan_is_preview {
-                                    "Aperçu en cours…"
+                                    t.preview_in_progress
                                 } else {
-                                    "Numérisation en cours…"
+                                    t.scan_in_progress
                                 })
                                 .size(16.0)
                                 .strong()
@@ -1758,7 +2283,7 @@ impl RscanApp {
                                     .desired_height(6.0),
                             );
                             ui.add_space(10.0);
-                            if ui.button("Annuler").clicked() {
+                            if ui.button(t.cancel_btn).clicked() {
                                 if let Some(flag) = &self.cancel_flag {
                                     flag.store(true, Ordering::Relaxed);
                                 }
@@ -1771,12 +2296,18 @@ impl RscanApp {
     fn draw_saved_toast(&mut self, ui: &mut egui::Ui, area: Rect) {
         let mut close_toast = false;
         let pal = self.palette;
+        let t = tr(self.config.language);
 
         if let Some(toast) = &self.toast {
-            if toast.created_at.elapsed().as_secs() > 14 {
+            let max_age = if toast.saved_path.is_some() { 14 } else { 4 };
+            if toast.created_at.elapsed().as_secs() > max_age {
                 close_toast = true;
             } else {
-                let pos = Pos2::new((area.right() - 365.0).max(area.left() + 12.0), area.bottom() - 92.0);
+                let height_off = if toast.saved_path.is_some() { 92.0 } else { 58.0 };
+                let pos = Pos2::new(
+                    (area.right() - 365.0).max(area.left() + 12.0),
+                    area.bottom() - height_off,
+                );
                 let saved_path = toast.saved_path.clone();
                 let title = toast.title.clone();
 
@@ -1809,15 +2340,17 @@ impl RscanApp {
                                         }
                                     });
                                 });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Afficher le fichier").clicked() {
-                                        open_file_in_windows(&saved_path);
-                                    }
-                                    if ui.button("Ouvrir le dossier").clicked() {
-                                        reveal_in_explorer(&saved_path);
-                                    }
-                                });
+                                if let Some(path) = saved_path {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button(t.open_file_btn).clicked() {
+                                            open_file_in_windows(&path);
+                                        }
+                                        if ui.button(t.reveal_folder_btn).clicked() {
+                                            reveal_in_explorer(&path);
+                                        }
+                                    });
+                                }
                             });
                     });
             }
@@ -1834,22 +2367,34 @@ impl eframe::App for RscanApp {
         self.sync_theme(ctx);
         self.poll_backend_events();
 
-        // Keyboard shortcuts: Ctrl+S to Save, Ctrl+P for Preview, Ctrl+Enter to Scan
         if !self.is_scanning {
-            let (ctrl_s, ctrl_enter) = ctx.input(|i| {
+            let (ctrl_s, ctrl_enter, ctrl_c) = ctx.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::S),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::Enter),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::C),
                 )
             });
             if ctrl_s && !self.pages.is_empty() {
                 self.save_document_now();
             } else if ctrl_enter {
                 self.trigger_scan(false);
+            } else if ctrl_c && !self.pages.is_empty() {
+                if let Some(p) = self.pages.get(self.current_page_idx) {
+                    if copy_image_to_clipboard(&p.final_processed_image()).is_ok() {
+                        let t = tr(self.config.language);
+                        self.toast = Some(ToastBanner {
+                            title: t.copied_toast.to_string(),
+                            saved_path: None,
+                            created_at: Instant::now(),
+                        });
+                    }
+                }
             }
         }
 
         self.render_left_sidebar(ctx);
+        self.render_right_thumbnails_panel(ctx);
         self.render_right_workspace(ctx);
     }
 }

@@ -14,7 +14,6 @@ const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/ADTCyan/Rscan/re
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
-    pub version: String,
     pub tag_name: String,
     pub html_url: String,
     pub installer_name: Option<String>,
@@ -131,7 +130,6 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
             .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"));
 
         Ok(Some(UpdateInfo {
-            version: normalize_version_str(&release.tag_name),
             tag_name: release.tag_name,
             html_url: release.html_url,
             installer_name: exe_asset.as_ref().map(|a| a.name.clone()),
