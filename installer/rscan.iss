@@ -1,7 +1,7 @@
 ; Script Inno Setup 6 multilingue (FR / EN / ES / DE) pour Rscan
 
 #define MyAppName "Rscan"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.2.2"
 #define MyAppPublisher "Rscan"
 #define MyAppExeName "Rscan.exe"
 
@@ -56,6 +56,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -63,7 +64,7 @@ var
   CfgDir: string;
   LangFile: string;
 begin
-  if CurStep = ssPostInstall then
+  if (CurStep = ssPostInstall) and (not WizardSilent) then
   begin
     CfgDir := ExpandConstant('{userappdata}\Rscan');
     ForceDirectories(CfgDir);

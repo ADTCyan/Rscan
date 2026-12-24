@@ -10,9 +10,9 @@ use crate::ocr;
 use crate::theme::{apply_fluent_theme, install_windows_fonts, FluentPalette};
 use crate::updater::{UpdateEvent, UpdateInfo, UpdaterClient};
 use crate::wia::{
-    copy_image_to_clipboard, copy_text_to_clipboard, is_windows_dark_mode, open_file_in_windows,
-    pick_folder_dialog, pick_image_files_dialog, reveal_in_explorer, save_file_dialog,
-    set_window_dark_titlebar, ScannerBackend, WorkerEvent,
+    copy_image_to_clipboard, copy_text_to_clipboard, is_windows_dark_mode,
+    launch_silent_installer, open_file_in_windows, pick_folder_dialog, pick_image_files_dialog,
+    reveal_in_explorer, save_file_dialog, set_window_dark_titlebar, ScannerBackend, WorkerEvent,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
@@ -354,7 +354,7 @@ impl RscanApp {
                 }
                 UpdateEvent::DownloadFinished(installer_path) => {
                     self.is_downloading_update = false;
-                    open_file_in_windows(&installer_path);
+                    launch_silent_installer(&installer_path);
                     std::process::exit(0);
                 }
                 UpdateEvent::DownloadFailed(msg) => {
@@ -1564,7 +1564,7 @@ impl RscanApp {
                                                     ui.with_layout(
                                                         Layout::right_to_left(Align::Center),
                                                         |ui| {
-                                                            if ui.small_button("✕").clicked() {
+                                                            if ui.small_button(RichText::new("×").size(14.5).strong()).clicked() {
                                                                 remove_idx = Some(idx);
                                                             }
                                                             if idx + 1 < total
@@ -2044,7 +2044,7 @@ impl RscanApp {
                                         open_update_url = Some(info.html_url.clone());
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button(RichText::new("×").size(14.5).strong()).clicked() {
                                             dismiss_update = true;
                                         }
                                     });
@@ -2079,7 +2079,7 @@ impl RscanApp {
                                 ui.label(RichText::new("⚠").size(15.0).color(pal.danger));
                                 ui.label(RichText::new(err).size(13.0).color(pal.text_primary));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("✕").clicked() {
+                                    if ui.small_button(RichText::new("×").size(14.5).strong()).clicked() {
                                         dismiss_error = true;
                                     }
                                 });
@@ -2624,7 +2624,7 @@ impl RscanApp {
                                             .color(pal.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button(RichText::new("×").size(14.5).strong()).clicked() {
                                             close_toast = true;
                                         }
                                     });

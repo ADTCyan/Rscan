@@ -29,7 +29,7 @@ use windows::Win32::System::Com::StructuredStorage::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, IStream,
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
-    STGM_CREATE, STGM_READWRITE, STGM_SHARE_DENY_NONE,
+    STGM_CREATE, STGM_READWRITE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::DataExchange::{
@@ -330,7 +330,7 @@ impl IWiaTransferCallback_Impl for WiaStreamCallback_Impl {
         let idx = self.page_counter.fetch_add(1, Ordering::Relaxed);
         let file_path = self.temp_dir.join(format!("page_{idx:04}.img"));
         let path_w = HSTRING::from(file_path.to_string_lossy().as_ref());
-        let mode = (STGM_CREATE | STGM_READWRITE | STGM_SHARE_DENY_NONE).0;
+        let mode = (STGM_CREATE | STGM_READWRITE).0;
 
         let stream = unsafe { SHCreateStreamOnFileW(&path_w, mode)? };
         if let Ok(mut guard) = self.saved_files.lock() {
@@ -347,17 +347,50 @@ fn run_wia2_hardware_scan(
     cancel_flag: &Arc<AtomicBool>,
     send_event: &Arc<dyn Fn(WorkerEvent) + Send + Sync>,
 ) -> Result<Vec<(DynamicImage, u32)>, String> {
+    match run_wia2_attempt(device_id, settings, is_preview, false, cancel_flag, send_event) {
+        Ok(pages) => Ok(pages),
+        Err((hr, msg)) if hr == HRESULT(-2147467259) /* E_FAIL 0x80004005 */ => {
+            // Some WSD/eSCL drivers return E_FAIL when optional extent/format/brightness properties
+            // are customized. Automatically retry once with minimal driver-default properties!
+            send_event(WorkerEvent::ScanProgress {
+                fraction: 0.12,
+                status: "Nouvelle tentative en mode compatible WIA 2.0…".to_string(),
+            });
+            run_wia2_attempt(device_id, settings, is_preview, true, cancel_flag, send_event)
+                .map_err(|(_, retry_msg)| {
+                    if retry_msg.is_empty() {
+                        msg
+                    } else {
+                        retry_msg
+                    }
+                })
+        }
+        Err((_, msg)) => Err(msg),
+    }
+}
+
+fn run_wia2_attempt(
+    device_id: &str,
+    settings: &ScanSettings,
+    is_preview: bool,
+    minimal_compat_mode: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    send_event: &Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+) -> Result<Vec<(DynamicImage, u32)>, (HRESULT, String)> {
     send_event(WorkerEvent::ScanProgress {
         fraction: 0.06,
         status: "Connexion au scanner WIA 2.0…".to_string(),
     });
 
-    let dev_mgr = create_wia_dev_mgr()?;
+    let dev_mgr = create_wia_dev_mgr().map_err(|e| (HRESULT(0), e))?;
     let bstr_id = BSTR::from(device_id);
     let root_item = unsafe { dev_mgr.CreateDevice(0, &bstr_id) }.map_err(|e| {
-        format_wia_error(
-            "Impossible de se connecter au scanner (vérifiez qu'il est allumé et sur le réseau)",
+        (
             e.code(),
+            format_wia_error(
+                "Impossible de se connecter au scanner (vérifiez qu'il est allumé et sur le réseau)",
+                e.code(),
+            ),
         )
     })?;
 
@@ -365,37 +398,46 @@ fn run_wia2_hardware_scan(
         return Ok(Vec::new());
     }
 
-    // Configure root document handling if present (needed by hybrid WIA 1.0/2.0 & some WSD drivers)
-    if let Ok(root_props) = root_item.cast::<IWiaPropertyStorage>() {
-        let caps = read_prop_i32(&root_props, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES_ID).unwrap_or(0);
-        match settings.source {
-            ScanSource::Flatbed => {
-                let _ = write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, FLATBED_SELECT);
-            }
-            ScanSource::Feeder => {
-                let _ = write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, FEEDER as i32);
-                let _ = write_prop_i32(&root_props, WIA_IPS_PAGES, if is_preview { 1 } else { 0 });
-            }
-            ScanSource::Duplex => {
-                let sel = if (caps & DUP_CAP) != 0 || caps == 0 {
-                    DUPLEX as i32
-                } else {
-                    FEEDER as i32
-                };
-                if write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, sel).is_err() {
-                    let _ = write_prop_i32(
-                        &root_props,
-                        WIA_IPS_DOCUMENT_HANDLING_SELECT,
-                        (FEEDER | DUPLEX) as i32,
-                    );
+    // Discover child items (Flatbed / Feeder / Auto) first so we know if this is a true WIA 2.0 device
+    let (scan_item, has_dedicated_wia2_category) =
+        select_wia_child_item(&root_item, settings.source).map_err(|e| (HRESULT(0), e))?;
+
+    // Only write deprecated WIA 1.0 Root DOCUMENT_HANDLING_SELECT on legacy single-item drivers
+    // (writing it on WIA 2.0 WSD drivers can conflict with Flatbed/Feeder child item state!)
+    if !has_dedicated_wia2_category {
+        if let Ok(root_props) = root_item.cast::<IWiaPropertyStorage>() {
+            let caps =
+                read_prop_i32(&root_props, WIA_DPS_DOCUMENT_HANDLING_CAPABILITIES_ID).unwrap_or(0);
+            match settings.source {
+                ScanSource::Flatbed => {
+                    let _ =
+                        write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, FLATBED_SELECT);
                 }
-                let _ = write_prop_i32(&root_props, WIA_IPS_PAGES, if is_preview { 1 } else { 0 });
+                ScanSource::Feeder => {
+                    let _ =
+                        write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, FEEDER as i32);
+                    let _ =
+                        write_prop_i32(&root_props, WIA_IPS_PAGES, if is_preview { 1 } else { 0 });
+                }
+                ScanSource::Duplex => {
+                    let sel = if (caps & DUP_CAP) != 0 || caps == 0 {
+                        DUPLEX as i32
+                    } else {
+                        FEEDER as i32
+                    };
+                    if write_prop_i32(&root_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, sel).is_err() {
+                        let _ = write_prop_i32(
+                            &root_props,
+                            WIA_IPS_DOCUMENT_HANDLING_SELECT,
+                            (FEEDER | DUPLEX) as i32,
+                        );
+                    }
+                    let _ =
+                        write_prop_i32(&root_props, WIA_IPS_PAGES, if is_preview { 1 } else { 0 });
+                }
             }
         }
     }
-
-    // Discover child items (Flatbed / Feeder / Auto)
-    let scan_item = select_wia_child_item(&root_item, settings.source)?;
 
     send_event(WorkerEvent::ScanProgress {
         fraction: 0.12,
@@ -404,9 +446,9 @@ fn run_wia2_hardware_scan(
 
     let item_props: IWiaPropertyStorage = scan_item
         .cast()
-        .map_err(|e| format!("Impossible de lire les propriétés de la source : {e}"))?;
+        .map_err(|e| (e.code(), format!("Impossible de lire les propriétés de la source : {e}")))?;
 
-    // Configure Feeder / Duplex / Pages on the child item if applicable
+    // Configure Feeder / Duplex / Pages on the Feeder child item if applicable
     if matches!(settings.source, ScanSource::Feeder | ScanSource::Duplex) {
         if settings.source == ScanSource::Duplex {
             if write_prop_i32(&item_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, DUPLEX as i32).is_err()
@@ -417,15 +459,14 @@ fn run_wia2_hardware_scan(
                     (FEEDER | DUPLEX) as i32,
                 );
             }
-        } else {
-            let _ = write_prop_i32(&item_props, WIA_IPS_DOCUMENT_HANDLING_SELECT, FEEDER as i32);
         }
-        // 1 page for preview, 0 = all pages in ADF feeder for full scan
-        if write_prop_i32(&item_props, WIA_IPS_PAGES, if is_preview { 1 } else { 0 }).is_err()
-            && !is_preview
-        {
-            // Some eSCL/WSD drivers don't accept 0 for unlimited pages and prefer a positive max count
-            let _ = write_prop_i32(&item_props, WIA_IPS_PAGES, 100);
+        let target_pages = if is_preview || minimal_compat_mode {
+            1
+        } else {
+            0
+        };
+        if write_prop_i32(&item_props, WIA_IPS_PAGES, target_pages).is_err() && target_pages == 0 {
+            let _ = write_prop_i32(&item_props, WIA_IPS_PAGES, 1);
         }
     }
 
@@ -435,16 +476,16 @@ fn run_wia2_hardware_scan(
         ColorMode::Grayscale => WIA_DATA_GRAYSCALE as i32,
         ColorMode::BlackAndWhite => WIA_DATA_THRESHOLD as i32,
     };
-    let mut hw_color_applied = write_prop_i32(&item_props, WIA_IPA_DATATYPE, desired_datatype).is_ok();
+    let mut hw_color_applied =
+        write_prop_i32(&item_props, WIA_IPA_DATATYPE, desired_datatype).is_ok();
     if !hw_color_applied && settings.color_mode == ColorMode::BlackAndWhite {
-        // Many eSCL printers support Grayscale + Color in hardware, and B&W is thresholded in software
         let _ = write_prop_i32(&item_props, WIA_IPA_DATATYPE, WIA_DATA_GRAYSCALE as i32);
     } else if !hw_color_applied {
         let _ = write_prop_i32(&item_props, WIA_IPA_DATATYPE, WIA_DATA_COLOR as i32);
         hw_color_applied = settings.color_mode == ColorMode::Color;
     }
 
-    // 2. Resolution (WIA_IPS_XRES & WIA_IPS_YRES) — must be set BEFORE XEXTENT/YEXTENT!
+    // 2. Resolution (WIA_IPS_XRES & WIA_IPS_YRES) — set BEFORE extent!
     let target_dpi = if is_preview { 100 } else { settings.dpi } as i32;
     let chosen_xres = negotiate_prop_i32(&item_props, WIA_IPS_XRES, target_dpi);
     let chosen_yres = negotiate_prop_i32(&item_props, WIA_IPS_YRES, chosen_xres);
@@ -458,47 +499,59 @@ fn run_wia2_hardware_scan(
         .unwrap_or(chosen_yres)
         .max(72);
 
-    // 3. Scan origin & extent in pixels (at current XRES/YRES)
-    let _ = write_prop_i32(&item_props, WIA_IPS_XPOS, 0);
-    let _ = write_prop_i32(&item_props, WIA_IPS_YPOS, 0);
+    // 3. Scan origin & extent in pixels (aligned to multiples of 8 px for WSD/Epson compatibility).
+    // In minimal_compat_mode or PaperSize::Default, keep the driver's native full-bed extent untouched!
+    if !minimal_compat_mode {
+        if let Some((w_milli, h_milli)) = settings.paper_size.size_thousandths_inch() {
+            let _ = write_prop_i32(&item_props, WIA_IPS_XPOS, 0);
+            let _ = write_prop_i32(&item_props, WIA_IPS_YPOS, 0);
 
-    let max_x_px = get_prop_max_i32(&item_props, WIA_IPS_XEXTENT);
-    let max_y_px = get_prop_max_i32(&item_props, WIA_IPS_YEXTENT);
+            let max_x_px = get_prop_max_i32(&item_props, WIA_IPS_XEXTENT);
+            let max_y_px = get_prop_max_i32(&item_props, WIA_IPS_YEXTENT);
 
-    if let Some((w_milli, h_milli)) = settings.paper_size.size_thousandths_inch() {
-        let mut want_w = ((w_milli as i64 * actual_xres as i64) / 1000) as i32;
-        let mut want_h = ((h_milli as i64 * actual_yres as i64) / 1000) as i32;
-        if let Some(mx) = max_x_px {
-            want_w = want_w.min(mx);
-        }
-        if let Some(my) = max_y_px {
-            want_h = want_h.min(my);
-        }
-        if want_w > 64 && want_h > 64 {
-            let _ = write_prop_i32(&item_props, WIA_IPS_XEXTENT, want_w);
-            let _ = write_prop_i32(&item_props, WIA_IPS_YEXTENT, want_h);
-        }
-    } else {
-        if let Some(mx) = max_x_px {
-            let _ = write_prop_i32(&item_props, WIA_IPS_XEXTENT, mx);
-        }
-        if let Some(my) = max_y_px {
-            let _ = write_prop_i32(&item_props, WIA_IPS_YEXTENT, my);
+            let mut want_w = ((w_milli as i64 * actual_xres as i64) / 1000) as i32;
+            let mut want_h = ((h_milli as i64 * actual_yres as i64) / 1000) as i32;
+            if let Some(mx) = max_x_px {
+                want_w = want_w.min(mx);
+            }
+            if let Some(my) = max_y_px {
+                want_h = want_h.min(my);
+            }
+            // Align to multiple of 8 pixels (required by several WSD/Epson firmware implementations)
+            want_w &= !7;
+            want_h &= !7;
+            if want_w >= 64 && want_h >= 64 {
+                let _ = write_prop_i32(&item_props, WIA_IPS_XEXTENT, want_w);
+                let _ = write_prop_i32(&item_props, WIA_IPS_YEXTENT, want_h);
+            }
         }
     }
 
-    // 4. Brightness & Contrast
-    let hw_b_ok = apply_scaled_wia_prop(&item_props, WIA_IPS_BRIGHTNESS, settings.brightness);
-    let hw_c_ok = apply_scaled_wia_prop(&item_props, WIA_IPS_CONTRAST, settings.contrast);
+    // 4. Brightness & Contrast (skip hardware write in minimal_compat_mode; software fallback handles it)
+    let hw_b_ok = if minimal_compat_mode {
+        false
+    } else {
+        apply_scaled_wia_prop(&item_props, WIA_IPS_BRIGHTNESS, settings.brightness)
+    };
+    let hw_c_ok = if minimal_compat_mode {
+        false
+    } else {
+        apply_scaled_wia_prop(&item_props, WIA_IPS_CONTRAST, settings.contrast)
+    };
 
-    // 5. Negotiate transfer format on IWiaTransfer (TYMED_FILE + PNG/BMP/JPEG)
-    let transfer: IWiaTransfer = scan_item
-        .cast()
-        .map_err(|e| format!("Ce périphérique ne prend pas en charge le transfert WIA 2.0 : {e}"))?;
+    // 5. Negotiate transfer format on IWiaTransfer
+    let transfer: IWiaTransfer = scan_item.cast().map_err(|e| {
+        (
+            e.code(),
+            format!("Ce périphérique ne prend pas en charge le transfert WIA 2.0 : {e}"),
+        )
+    })?;
 
-    let _ = write_prop_i32(&item_props, WIA_IPA_TYMED, TYMED_FILE_VAL);
-    let preferred_format = pick_best_transfer_format(&transfer);
-    let _ = write_prop_guid(&item_props, WIA_IPA_FORMAT, &preferred_format);
+    if !minimal_compat_mode {
+        let _ = write_prop_i32(&item_props, WIA_IPA_TYMED, TYMED_FILE_VAL);
+        let preferred_format = pick_best_transfer_format(&transfer);
+        let _ = write_prop_guid(&item_props, WIA_IPA_FORMAT, &preferred_format);
+    }
 
     // Create temporary folder for incoming WIA page streams
     let temp_dir = std::env::temp_dir().join(format!(
@@ -510,9 +563,9 @@ fn run_wia2_hardware_scan(
             .unwrap_or(0)
     ));
     fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Impossible de préparer le tampon temporaire : {e}"))?;
+        .map_err(|e| (HRESULT(0), format!("Impossible de préparer le tampon temporaire : {e}")))?;
 
-    let transfer_result = (|| -> Result<Vec<(DynamicImage, u32)>, String> {
+    let transfer_result = (|| -> Result<Vec<(DynamicImage, u32)>, (HRESULT, String)> {
         let saved_files = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
 
         let callback: IWiaTransferCallback = WiaStreamCallback {
@@ -537,7 +590,6 @@ fn run_wia2_hardware_scan(
         let is_feeder_multi =
             !is_preview && matches!(settings.source, ScanSource::Feeder | ScanSource::Duplex);
 
-        // Execute WIA 2.0 Download (looping for feeder drivers that transfer 1 sheet per Download call)
         loop {
             let dl_res = unsafe { transfer.Download(0, &callback) };
 
@@ -555,7 +607,6 @@ fn run_wia2_hardware_scan(
                     if !is_feeder_multi {
                         break;
                     }
-                    // Check if feeder still reports paper ready for single-page-per-call drivers
                     let root_status = root_item
                         .cast::<IWiaPropertyStorage>()
                         .ok()
@@ -574,19 +625,22 @@ fn run_wia2_hardware_scan(
                     }
                     if err.code().0 == WIA_ERROR_PAPER_EMPTY_HR {
                         if current_count > 0 {
-                            // Normal end of feeder after scanning >= 1 pages!
                             break;
                         } else {
-                            return Err(
+                            return Err((
+                                err.code(),
                                 "Le chargeur de documents est vide. Placez vos feuilles dans le chargeur ou choisissez la source « Plateau »."
                                     .to_string(),
-                            );
+                            ));
                         }
                     }
                     if current_count > 0 && is_feeder_multi {
                         break;
                     }
-                    return Err(format_wia_error("Échec lors de la numérisation", err.code()));
+                    return Err((
+                        err.code(),
+                        format_wia_error("Échec lors de la numérisation", err.code()),
+                    ));
                 }
             }
         }
@@ -609,7 +663,7 @@ fn run_wia2_hardware_scan(
             if bytes.is_empty() {
                 continue;
             }
-            let mut img = decode_wia_image_bytes(&bytes)?;
+            let mut img = decode_wia_image_bytes(&bytes).map_err(|e| (HRESULT(0), e))?;
 
             let sw_color = if hw_color_applied {
                 ColorMode::Color
@@ -625,7 +679,7 @@ fn run_wia2_hardware_scan(
         }
 
         if decoded_pages.is_empty() {
-            return Err("Aucune image n'a été reçue du scanner.".to_string());
+            return Err((HRESULT(0), "Aucune image n'a été reçue du scanner.".to_string()));
         }
 
         Ok(decoded_pages)
@@ -702,7 +756,10 @@ fn pick_best_transfer_format(transfer: &IWiaTransfer) -> GUID {
         .unwrap_or(WiaImgFmt_BMP)
 }
 
-fn select_wia_child_item(root: &IWiaItem2, source: ScanSource) -> Result<IWiaItem2, String> {
+fn select_wia_child_item(
+    root: &IWiaItem2,
+    source: ScanSource,
+) -> Result<(IWiaItem2, bool), String> {
     let mut all_items = Vec::<(IWiaItem2, GUID, i32)>::new();
     collect_transferable_items(root, &mut all_items);
 
@@ -716,23 +773,23 @@ fn select_wia_child_item(root: &IWiaItem2, source: ScanSource) -> Result<IWiaIte
             .iter()
             .find(|(_, cat, _)| *cat == WIA_CATEGORY_FEEDER || *cat == WIA_CATEGORY_FEEDER_FRONT)
         {
-            return Ok(it.clone());
+            return Ok((it.clone(), true));
         }
     } else if let Some((it, _, _)) = all_items
         .iter()
         .find(|(_, cat, _)| *cat == WIA_CATEGORY_FLATBED)
     {
-        return Ok(it.clone());
+        return Ok((it.clone(), true));
     }
 
     if let Some((it, _, _)) = all_items
         .iter()
         .find(|(_, cat, _)| *cat == WIA_CATEGORY_AUTO)
     {
-        return Ok(it.clone());
+        return Ok((it.clone(), true));
     }
 
-    Ok(all_items.into_iter().next().unwrap().0)
+    Ok((all_items.into_iter().next().unwrap().0, false))
 }
 
 fn collect_transferable_items(parent: &IWiaItem2, out: &mut Vec<(IWiaItem2, GUID, i32)>) {
@@ -1415,6 +1472,24 @@ pub fn set_window_dark_titlebar(window_title: &str, dark: bool) {
                 }
             }
         }
+    }
+}
+
+/// Launches a downloaded Inno Setup installer in silent upgrade mode (progress bar only,
+/// no installation wizard, no prompts) so the app updates seamlessly and relaunches automatically.
+pub fn launch_silent_installer(path: &Path) {
+    let op = HSTRING::from("open");
+    let target = HSTRING::from(path.to_string_lossy().as_ref());
+    let params = HSTRING::from("/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-");
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 

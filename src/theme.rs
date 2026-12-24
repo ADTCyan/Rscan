@@ -61,29 +61,43 @@ impl FluentPalette {
     }
 }
 
-/// Loads native Windows Segoe UI Variable / Segoe UI font if present on disk so Rscan looks
-/// indistinguishable from native Windows 11 Fluent apps.
+/// Loads native Windows Segoe UI Variable / Segoe UI font plus Segoe UI Symbol fallback
+/// so icons and symbols render crisply without missing-glyph squares.
 pub fn install_windows_fonts(ctx: &egui::Context) {
-    let candidates = [
+    let mut fonts = FontDefinitions::default();
+    let mut loaded_any = false;
+
+    for path in [
         r"C:\Windows\Fonts\SegUIVar.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
-    ];
-
-    for path in candidates {
+    ] {
         if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert(
-                "segoe_ui".to_owned(),
-                FontData::from_owned(bytes).into(),
-            );
+            fonts
+                .font_data
+                .insert("segoe_ui".to_owned(), FontData::from_owned(bytes).into());
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .insert(0, "segoe_ui".to_owned());
-            ctx.set_fonts(fonts);
+            loaded_any = true;
             break;
         }
+    }
+
+    if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        fonts.font_data.insert(
+            "segoe_ui_symbol".to_owned(),
+            FontData::from_owned(sym_bytes).into(),
+        );
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        let insert_pos = if loaded_any { 1 } else { 0 };
+        prop.insert(insert_pos, "segoe_ui_symbol".to_owned());
+        loaded_any = true;
+    }
+
+    if loaded_any {
+        ctx.set_fonts(fonts);
     }
 }
 
