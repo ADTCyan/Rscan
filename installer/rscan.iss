@@ -1,7 +1,7 @@
 ; Script Inno Setup 6 multilingue (FR / EN / ES / DE) pour Rscan
 
 #define MyAppName "Rscan"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "Rscan"
 #define MyAppExeName "Rscan.exe"
 

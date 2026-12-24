@@ -386,6 +386,11 @@ impl AppConfig {
                 if cfg.profiles.is_empty() {
                     cfg.profiles = ScanProfile::default_profiles();
                 }
+                // If the user reinstalled / upgraded and picked a language in Inno Setup, apply it once!
+                if let Some(inst_lang) = Language::take_installer_language() {
+                    cfg.language = inst_lang;
+                    cfg.save();
+                }
                 return cfg;
             }
         }

@@ -388,19 +388,24 @@ pub fn next_output_path(folder: &Path, prefix: &str, format: FileFormat) -> Resu
     Err("Impossible de trouver un nom de fichier libre.".to_string())
 }
 
-/// Exports one or more scanned pages to disk in the requested format.
-/// Returns the primary saved file path (and total number of files written).
-pub fn export_pages(
-    pages: &[ScannedPage],
+/// Exports pre-rendered `(DynamicImage, dpi)` pages with an optional per-page progress callback.
+/// Designed to run cleanly on a background thread without blocking the UI.
+pub fn export_rendered_pages<F>(
+    rendered_inputs: Vec<(DynamicImage, u32)>,
     folder: &Path,
     prefix: &str,
     format: FileFormat,
     pdf_quality: PdfQuality,
     ocr_enabled: bool,
     override_path: Option<PathBuf>,
-) -> Result<(PathBuf, usize), String> {
-    if pages.is_empty() {
-        return Err("Aucune page à enregistrer.".to_string());
+    mut on_progress: F,
+) -> Result<(PathBuf, usize), String>
+where
+    F: FnMut(f32, usize, usize),
+{
+    let total = rendered_inputs.len();
+    if total == 0 {
+        return Err("No pages to save.".to_string());
     }
 
     match format {
@@ -415,12 +420,11 @@ pub fn export_pages(
                 None => next_output_path(folder, prefix, FileFormat::Pdf)?,
             };
 
-            let mut rendered = Vec::with_capacity(pages.len());
-            for p in pages {
-                let mut img = p.final_processed_image();
-                let mut dpi = p.dpi.max(72);
+            let mut rendered = Vec::with_capacity(total);
+            for (idx, (mut img, mut dpi)) in rendered_inputs.into_iter().enumerate() {
+                on_progress((idx as f32) / (total as f32 + 0.5), idx + 1, total);
+                dpi = dpi.max(72);
 
-                // For Lightweight PDF compression, cap effective DPI to reduce file size dramatically
                 if let Some(max_dpi) = pdf_quality.max_dpi() {
                     if dpi > max_dpi {
                         let ratio = max_dpi as f32 / dpi as f32;
@@ -440,11 +444,12 @@ pub fn export_pages(
                 rendered.push((img, dpi, ocr_words));
             }
 
+            on_progress(0.95, total, total);
             write_multipage_pdf(&out_path, &rendered, pdf_quality.jpeg_quality())?;
             Ok((out_path, 1))
         }
         FileFormat::Jpeg | FileFormat::Png | FileFormat::Tiff => {
-            if pages.len() == 1 {
+            if total == 1 {
                 let out_path = match override_path {
                     Some(p) => {
                         if let Some(parent) = p.parent() {
@@ -454,7 +459,8 @@ pub fn export_pages(
                     }
                     None => next_output_path(folder, prefix, format)?,
                 };
-                save_single_image(&pages[0].final_processed_image(), &out_path, format)?;
+                on_progress(0.5, 1, 1);
+                save_single_image(&rendered_inputs[0].0, &out_path, format)?;
                 Ok((out_path, 1))
             } else {
                 let (base_dir, stem) = match override_path {
@@ -472,20 +478,49 @@ pub fn export_pages(
                     ),
                 };
                 fs::create_dir_all(&base_dir)
-                    .map_err(|e| format!("Impossible de créer le dossier : {e}"))?;
+                    .map_err(|e| format!("Cannot create folder: {e}"))?;
                 let ext = format.extension();
                 let mut first_path = None;
-                for (i, page) in pages.iter().enumerate() {
+                for (i, (img, _)) in rendered_inputs.iter().enumerate() {
+                    on_progress((i as f32) / total as f32, i + 1, total);
                     let path = base_dir.join(format!("{stem}_p{:02}.{ext}", i + 1));
-                    save_single_image(&page.final_processed_image(), &path, format)?;
+                    save_single_image(img, &path, format)?;
                     if first_path.is_none() {
                         first_path = Some(path);
                     }
                 }
-                Ok((first_path.unwrap(), pages.len()))
+                Ok((first_path.unwrap(), total))
             }
         }
     }
+}
+
+/// Exports one or more scanned pages to disk in the requested format.
+/// Returns the primary saved file path (and total number of files written).
+#[allow(dead_code)]
+pub fn export_pages(
+    pages: &[ScannedPage],
+    folder: &Path,
+    prefix: &str,
+    format: FileFormat,
+    pdf_quality: PdfQuality,
+    ocr_enabled: bool,
+    override_path: Option<PathBuf>,
+) -> Result<(PathBuf, usize), String> {
+    let rendered: Vec<(DynamicImage, u32)> = pages
+        .iter()
+        .map(|p| (p.final_processed_image(), p.dpi.max(72)))
+        .collect();
+    export_rendered_pages(
+        rendered,
+        folder,
+        prefix,
+        format,
+        pdf_quality,
+        ocr_enabled,
+        override_path,
+        |_, _, _| {},
+    )
 }
 
 fn save_single_image(img: &DynamicImage, path: &Path, format: FileFormat) -> Result<(), String> {
@@ -755,5 +790,55 @@ fn local_timestamp_string() -> String {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         format!("{secs}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whiten_background_cleans_light_gray_and_keeps_black() {
+        let mut img = RgbImage::from_pixel(20, 20, Rgb([218, 215, 208]));
+        img.put_pixel(10, 10, Rgb([15, 15, 15]));
+        let res = whiten_background(&DynamicImage::ImageRgb8(img), 60).to_rgb8();
+        assert_eq!(res.get_pixel(0, 0).0, [255, 255, 255]);
+        assert!(res.get_pixel(10, 10).0[0] < 30);
+    }
+
+    #[test]
+    fn auto_crop_finds_centered_document() {
+        let mut img = RgbImage::from_pixel(200, 200, Rgb([240, 240, 240]));
+        for y in 40..160 {
+            for x in 50..150 {
+                img.put_pixel(x, y, Rgb([40, 40, 40]));
+            }
+        }
+        let crop = auto_crop_rect(&DynamicImage::ImageRgb8(img));
+        assert!(crop.left > 0.15 && crop.left < 0.30);
+        assert!(crop.right > 0.70 && crop.right < 0.85);
+        assert!(crop.top > 0.12 && crop.top < 0.28);
+        assert!(crop.bottom > 0.72 && crop.bottom < 0.88);
+    }
+
+    #[test]
+    fn multipage_pdf_with_ocr_layer_is_valid() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(200, 300, Rgb([250, 250, 250])));
+        let words = vec![OcrWordBox {
+            text: "Facture€".to_string(),
+            x: 20.0,
+            y: 30.0,
+            h: 18.0,
+        }];
+        let out = std::env::temp_dir().join("rscan_unit_test.pdf");
+        write_multipage_pdf(&out, &[(img, 150, words)], 82).expect("PDF write failed");
+        let bytes = fs::read(&out).expect("PDF read failed");
+        let _ = fs::remove_file(&out);
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Filter /DCTDecode"));
+        assert!(text.contains("3 Tr"));
+        assert!(text.contains("(Facture\\200 ) Tj"));
+        assert!(text.trim_end().ends_with("%%EOF"));
     }
 }

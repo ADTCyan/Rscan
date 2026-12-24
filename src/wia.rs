@@ -31,6 +31,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     STGM_CREATE, STGM_READWRITE, STGM_SHARE_DENY_NONE,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -42,7 +43,7 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SHCreateStreamOnFileW, ShellExecuteW, FOS_ALLOWMULTISELECT,
     FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SW_SHOWNORMAL};
 
 const FLATBED_SELECT: i32 = 2; // FLATBED flag in WIA_DPS_DOCUMENT_HANDLING_SELECT
 const FEED_READY_FLAG: i32 = 1; // FEED_READY in WIA_DPS_DOCUMENT_HANDLING_STATUS
@@ -1359,6 +1360,62 @@ pub fn copy_image_to_clipboard(img: &DynamicImage) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Copies UTF-8 text into the Windows clipboard as `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len() * 2;
+
+    unsafe {
+        OpenClipboard(HWND::default())
+            .map_err(|e| format!("Clipboard open error: {e}"))?;
+        let _ = EmptyClipboard();
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| {
+            let _ = CloseClipboard();
+            format!("Clipboard alloc error: {e}")
+        })?;
+
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return Err("Clipboard lock error.".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let res = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
+        let _ = CloseClipboard();
+        res.map_err(|e| format!("Clipboard set error: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Applies Windows 11 immersive dark/light titlebar attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`)
+/// to this process's main window by title.
+pub fn set_window_dark_titlebar(window_title: &str, dark: bool) {
+    unsafe {
+        let title_h = HSTRING::from(window_title);
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_h.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == std::process::id() {
+                    let val: i32 = if dark { 1 } else { 0 };
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &val as *const i32 as *const std::ffi::c_void,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Opens a file with its default Windows application.

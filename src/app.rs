@@ -1,16 +1,18 @@
 use crate::export::{
-    auto_crop_rect, auto_deskew, compose_id_card_a4, estimate_export_size_kb, export_pages,
+    auto_crop_rect, auto_deskew, compose_id_card_a4, estimate_export_size_kb, export_rendered_pages,
 };
 use crate::i18n::{tr, Language};
 use crate::models::{
     AppConfig, ColorMode, CropRect, FileFormat, PaperSize, PdfQuality, ScanProfile, ScanSource,
     ScannedPage, ScannerDevice, ThemePreference,
 };
+use crate::ocr;
 use crate::theme::{apply_fluent_theme, install_windows_fonts, FluentPalette};
 use crate::updater::{UpdateEvent, UpdateInfo, UpdaterClient};
 use crate::wia::{
-    copy_image_to_clipboard, is_windows_dark_mode, open_file_in_windows, pick_folder_dialog,
-    pick_image_files_dialog, reveal_in_explorer, save_file_dialog, ScannerBackend, WorkerEvent,
+    copy_image_to_clipboard, copy_text_to_clipboard, is_windows_dark_mode, open_file_in_windows,
+    pick_folder_dialog, pick_image_files_dialog, reveal_in_explorer, save_file_dialog,
+    set_window_dark_titlebar, ScannerBackend, WorkerEvent,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
@@ -19,8 +21,19 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
+
+enum BgJobEvent {
+    Progress { fraction: f32, status: String },
+    ExportDone {
+        saved_path: PathBuf,
+        file_count: usize,
+        page_count: usize,
+    },
+    OcrTextDone(String),
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CropDragHandle {
@@ -98,10 +111,17 @@ pub struct RscanApp {
     error_banner: Option<String>,
     toast: Option<ToastBanner>,
 
+    // Background export / OCR job state
+    bg_job_rx: Option<mpsc::Receiver<BgJobEvent>>,
+    bg_job_title: String,
+    bg_job_status: String,
+    bg_job_progress: f32,
+
     // Theme tracking
     system_dark_cached: bool,
     last_theme_poll: Instant,
     applied_dark: Option<bool>,
+    titlebar_synced: bool,
     palette: FluentPalette,
 }
 
@@ -155,9 +175,14 @@ impl RscanApp {
             manual_update_status: ManualUpdateStatus::Idle,
             error_banner: None,
             toast: None,
+            bg_job_rx: None,
+            bg_job_title: String::new(),
+            bg_job_status: String::new(),
+            bg_job_progress: 0.0,
             system_dark_cached: system_dark,
             last_theme_poll: Instant::now(),
             applied_dark: Some(want_dark),
+            titlebar_synced: false,
             palette,
         }
     }
@@ -172,13 +197,23 @@ impl RscanApp {
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
         };
-        if self.applied_dark != Some(want_dark) {
+        if self.applied_dark != Some(want_dark) || !self.titlebar_synced {
             self.palette = apply_fluent_theme(ctx, want_dark);
             self.applied_dark = Some(want_dark);
+            set_window_dark_titlebar("Scanner — Rscan", want_dark);
+            self.titlebar_synced = true;
         }
     }
 
-    fn poll_backend_events(&mut self) {
+    fn is_busy(&self) -> bool {
+        self.is_scanning || self.bg_job_rx.is_some()
+    }
+
+    fn evict_page_thumb(&mut self, page_id: u64) {
+        self.thumb_cache.retain(|k, _| k.0 != page_id);
+    }
+
+    fn poll_backend_events(&mut self, ctx: &egui::Context) {
         while let Some(evt) = self.backend.try_recv() {
             match evt {
                 WorkerEvent::DevicesLoaded(list) => {
@@ -283,7 +318,7 @@ impl RscanApp {
                         self.reset_view();
 
                         if !self.config.append_pages_mode {
-                            self.save_document_now();
+                            self.save_document_now(ctx);
                         }
                     }
                 }
@@ -327,6 +362,87 @@ impl RscanApp {
                     self.error_banner = Some(msg);
                 }
             }
+        }
+
+        // Poll async export / OCR worker
+        let mut clear_job = false;
+        let mut finished_toast: Option<ToastBanner> = None;
+        let mut finished_error: Option<String> = None;
+        let mut saved_parent: Option<PathBuf> = None;
+        let t = tr(self.config.language);
+
+        if let Some(rx) = &self.bg_job_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    BgJobEvent::Progress { fraction, status } => {
+                        self.bg_job_progress = fraction;
+                        self.bg_job_status = status;
+                    }
+                    BgJobEvent::ExportDone {
+                        saved_path,
+                        file_count,
+                        page_count,
+                    } => {
+                        clear_job = true;
+                        saved_parent = saved_path.parent().map(|p| p.to_path_buf());
+                        let file_name = saved_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| saved_path.display().to_string());
+                        let title = if file_count > 1 {
+                            format!("{file_count} files saved ({file_name}…)")
+                        } else if page_count > 1 {
+                            format!("PDF ({page_count} pages): {file_name}")
+                        } else {
+                            file_name
+                        };
+                        finished_toast = Some(ToastBanner {
+                            title,
+                            saved_path: Some(saved_path),
+                            created_at: Instant::now(),
+                        });
+                    }
+                    BgJobEvent::OcrTextDone(text) => {
+                        clear_job = true;
+                        if text.trim().is_empty() {
+                            finished_toast = Some(ToastBanner {
+                                title: t.ocr_empty_toast.to_string(),
+                                saved_path: None,
+                                created_at: Instant::now(),
+                            });
+                        } else {
+                            match copy_text_to_clipboard(&text) {
+                                Ok(()) => {
+                                    finished_toast = Some(ToastBanner {
+                                        title: t.ocr_copied_toast.to_string(),
+                                        saved_path: None,
+                                        created_at: Instant::now(),
+                                    });
+                                }
+                                Err(e) => finished_error = Some(e),
+                            }
+                        }
+                    }
+                    BgJobEvent::Failed(err) => {
+                        clear_job = true;
+                        finished_error = Some(err);
+                    }
+                }
+            }
+        }
+        if clear_job {
+            self.bg_job_rx = None;
+        }
+        if let Some(parent) = saved_parent {
+            self.config.push_recent_folder(parent);
+            self.config.save();
+        }
+        if let Some(toast) = finished_toast {
+            self.toast = Some(toast);
+            self.error_banner = None;
+        }
+        if let Some(err) = finished_error {
+            self.error_banner = Some(err);
         }
     }
 
@@ -404,7 +520,10 @@ impl RscanApp {
         self.cancel_flag = Some(flag);
     }
 
-    fn save_document_now(&mut self) {
+    fn save_document_now(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
         let ready_count = self.pages.iter().filter(|p| !p.is_preview_only).count();
         if ready_count > 0 {
             self.pages.retain(|p| !p.is_preview_only);
@@ -434,43 +553,93 @@ impl RscanApp {
             None
         };
 
-        match export_pages(
-            &self.pages,
-            &self.config.output_folder,
-            &self.config.file_prefix,
-            self.config.settings.file_format,
-            self.config.pdf_quality,
-            self.config.ocr_enabled,
-            override_path,
-        ) {
-            Ok((saved_path, file_count)) => {
-                if let Some(parent) = saved_path.parent() {
-                    self.config.push_recent_folder(parent.to_path_buf());
-                    self.config.save();
-                }
-                let file_name = saved_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| saved_path.display().to_string());
-                let title = if file_count > 1 {
-                    format!("{file_count} files saved ({file_name}…)")
-                } else if self.pages.len() > 1 {
-                    format!("PDF ({} pages): {file_name}", self.pages.len())
-                } else {
-                    file_name
-                };
+        let rendered: Vec<(image::DynamicImage, u32)> = self
+            .pages
+            .iter()
+            .map(|p| (p.final_processed_image(), p.dpi.max(72)))
+            .collect();
+        let page_count = rendered.len();
+        let folder = self.config.output_folder.clone();
+        let prefix = self.config.file_prefix.clone();
+        let format = self.config.settings.file_format;
+        let pdf_quality = self.config.pdf_quality;
+        let ocr_enabled = self.config.ocr_enabled;
+        let t = tr(self.config.language);
 
-                self.toast = Some(ToastBanner {
-                    title,
-                    saved_path: Some(saved_path),
-                    created_at: Instant::now(),
-                });
-                self.error_banner = None;
-            }
-            Err(err) => {
-                self.error_banner = Some(err);
-            }
+        let (tx, rx) = mpsc::channel();
+        self.bg_job_rx = Some(rx);
+        self.bg_job_title = t.exporting_progress.to_string();
+        self.bg_job_status = if ocr_enabled && format == FileFormat::Pdf {
+            t.ocr_running_progress.to_string()
+        } else {
+            format!("Page 1 / {page_count}…")
+        };
+        self.bg_job_progress = 0.08;
+
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("rscan-export-worker".to_string())
+            .spawn(move || {
+                let res = export_rendered_pages(
+                    rendered,
+                    &folder,
+                    &prefix,
+                    format,
+                    pdf_quality,
+                    ocr_enabled,
+                    override_path,
+                    |fraction, cur, tot| {
+                        let status = if ocr_enabled && format == FileFormat::Pdf {
+                            format!("OCR & PDF — Page {cur} / {tot}…")
+                        } else {
+                            format!("Page {cur} / {tot}…")
+                        };
+                        let _ = tx.send(BgJobEvent::Progress { fraction, status });
+                        repaint.request_repaint();
+                    },
+                );
+                match res {
+                    Ok((saved_path, file_count)) => {
+                        let _ = tx.send(BgJobEvent::ExportDone {
+                            saved_path,
+                            file_count,
+                            page_count,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(BgJobEvent::Failed(e));
+                    }
+                }
+                repaint.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_copy_ocr_text(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
         }
+        let Some(page) = self.pages.get(self.current_page_idx) else {
+            return;
+        };
+        let img = page.final_processed_image();
+        let t = tr(self.config.language);
+
+        let (tx, rx) = mpsc::channel();
+        self.bg_job_rx = Some(rx);
+        self.bg_job_title = t.ocr_running_progress.to_string();
+        self.bg_job_status = "Windows.Media.Ocr…".to_string();
+        self.bg_job_progress = 0.35;
+
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("rscan-ocr-copy".to_string())
+            .spawn(move || {
+                let text = ocr::recognize_plain_text(&img);
+                let _ = tx.send(BgJobEvent::OcrTextDone(text));
+                repaint.request_repaint();
+            })
+            .ok();
     }
 
     fn ensure_current_texture(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
@@ -524,9 +693,14 @@ impl RscanApp {
         let lang = self.config.language;
         let t = tr(lang);
 
+        let win_w = ctx.screen_rect().width();
+        let sidebar_w = (win_w * 0.28).clamp(260.0, 336.0);
+
         egui::SidePanel::left("windows_scan_sidebar")
-            .resizable(false)
-            .exact_width(336.0)
+            .resizable(true)
+            .default_width(sidebar_w)
+            .min_width(245.0)
+            .max_width(380.0)
             .frame(
                 Frame::NONE
                     .fill(pal.sidebar_bg)
@@ -1248,7 +1422,21 @@ impl RscanApp {
                                         self.config.save();
                                     }
 
-                                    // Startup update check toggle
+                                    // Startup update check & Auto-whiten toggles
+                                    let mut auto_wh = self.config.whiten_enabled;
+                                    if ui
+                                        .checkbox(
+                                            &mut auto_wh,
+                                            RichText::new(t.auto_whiten_checkbox)
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.whiten_enabled = auto_wh;
+                                        self.config.save();
+                                    }
+
                                     let mut chk_upd = self.config.check_updates_on_startup;
                                     if ui
                                         .checkbox(
@@ -1280,9 +1468,12 @@ impl RscanApp {
         let pal = self.palette;
         let t = tr(self.config.language);
 
+        let win_w = ctx.screen_rect().width();
+        let thumb_panel_w = if win_w < 920.0 { 116.0 } else { 142.0 };
+
         egui::SidePanel::right("pages_thumbnail_panel")
             .resizable(false)
-            .exact_width(142.0)
+            .exact_width(thumb_panel_w)
             .frame(
                 Frame::NONE
                     .fill(pal.sidebar_bg)
@@ -1333,8 +1524,8 @@ impl RscanApp {
                                     );
                                     let (ow, oh) = self.pages[idx].oriented_dimensions();
                                     let aspect = (ow as f32 / oh.max(1) as f32).clamp(0.45, 1.8);
-                                    let disp_w = 104.0_f32;
-                                    let disp_h = (disp_w / aspect).clamp(62.0, 138.0);
+                                    let disp_w = (ui.available_width() - 14.0).clamp(74.0, 104.0);
+                                    let disp_h = (disp_w / aspect).clamp(56.0, 138.0);
 
                                     let border_col = if is_selected { pal.accent } else { pal.border };
                                     let border_w = if is_selected { 2.0_f32 } else { 1.0_f32 };
@@ -1407,7 +1598,8 @@ impl RscanApp {
                             }
                         }
                         if let Some(i) = remove_idx {
-                            self.pages.remove(i);
+                            let removed = self.pages.remove(i);
+                            self.evict_page_thumb(removed.id);
                             if self.current_page_idx >= self.pages.len() {
                                 self.current_page_idx = self.pages.len().saturating_sub(1);
                             }
@@ -1436,7 +1628,7 @@ impl RscanApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(pal.canvas_bg))
             .show(ctx, |ui| {
-                // Top command toolbar
+                // Responsive Flex Top Command Toolbar (with consolidated "Édition ▾" menu so buttons never clip)
                 egui::TopBottomPanel::top("preview_top_toolbar")
                     .resizable(false)
                     .frame(
@@ -1446,160 +1638,234 @@ impl RscanApp {
                             .stroke(Stroke::new(1.0_f32, pal.divider)),
                     )
                     .show_inside(ui, |ui| {
+                        let has_page = !self.pages.is_empty();
+                        let busy = self.is_busy();
+
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                            let has_page = !self.pages.is_empty();
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-                            ui.add_enabled_ui(has_page && !self.is_scanning, |ui| {
-                                if ui.button(t.rotate_left).clicked() {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.rotation_steps = (p.rotation_steps + 3) % 4;
-                                        self.cached_texture = None;
-                                    }
-                                }
-                                if ui.button(t.rotate_right).clicked() {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.rotation_steps = (p.rotation_steps + 1) % 4;
-                                        self.cached_texture = None;
-                                    }
-                                }
+                            // Consolidated "Édition ▾" dropdown menu for all PDF / Page editing tools
+                            ui.add_enabled_ui(has_page && !busy, |ui| {
+                                ui.menu_button(
+                                    RichText::new(t.edit_menu)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                    |ui| {
+                                        ui.set_min_width(230.0);
 
-                                // Auto-Crop
-                                if ui.button(t.auto_crop).clicked() {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        let oriented = p.rotated_image();
-                                        p.crop = auto_crop_rect(&oriented);
-                                    }
-                                }
-
-                                // Auto-Deskew
-                                if ui.button(t.deskew).clicked() {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        let (fixed, deg) = auto_deskew(&p.original);
-                                        if deg.abs() >= 0.24 {
-                                            p.original = fixed;
-                                            p.revision = p.revision.wrapping_add(1);
-                                            self.cached_texture = None;
+                                        if ui.button(t.rotate_left).clicked() {
+                                            let mut evict_id = None;
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                p.rotation_steps = (p.rotation_steps + 3) % 4;
+                                                evict_id = Some(p.id);
+                                                self.cached_texture = None;
+                                            }
+                                            if let Some(id) = evict_id {
+                                                self.evict_page_thumb(id);
+                                            }
+                                            ui.close_menu();
                                         }
-                                    }
-                                }
-
-                                // Reset Crop
-                                let has_custom_crop = self
-                                    .pages
-                                    .get(self.current_page_idx)
-                                    .map(|p| !p.crop.is_full())
-                                    .unwrap_or(false);
-                                if ui
-                                    .add_enabled(has_custom_crop, egui::Button::new(t.full_page))
-                                    .clicked()
-                                {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.crop = CropRect::default();
-                                    }
-                                }
-
-                                // Background Whitening toggle + slider
-                                let current_whiten = self
-                                    .pages
-                                    .get(self.current_page_idx)
-                                    .map(|p| p.whiten_level > 0)
-                                    .unwrap_or(false);
-                                let whiten_btn = egui::Button::new(
-                                    RichText::new(if current_whiten {
-                                        t.whiten_on
-                                    } else {
-                                        t.whiten_off
-                                    })
-                                    .color(if current_whiten {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text_primary
-                                    }),
-                                )
-                                .fill(if current_whiten {
-                                    pal.accent
-                                } else {
-                                    pal.input_bg
-                                });
-                                if ui.add(whiten_btn).clicked() {
-                                    let strength = self.config.whiten_strength.max(20);
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.whiten_level =
-                                            if p.whiten_level > 0 { 0 } else { strength };
-                                        self.cached_texture = None;
-                                    }
-                                }
-                                if current_whiten {
-                                    let mut lvl = self
-                                        .pages
-                                        .get(self.current_page_idx)
-                                        .map(|p| p.whiten_level)
-                                        .unwrap_or(55);
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut lvl, 10..=100)
-                                                .show_value(false)
-                                                .trailing_fill(true),
-                                        )
-                                        .changed()
-                                    {
-                                        if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                            p.whiten_level = lvl;
-                                            self.cached_texture = None;
+                                        if ui.button(t.rotate_right).clicked() {
+                                            let mut evict_id = None;
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                p.rotation_steps = (p.rotation_steps + 1) % 4;
+                                                evict_id = Some(p.id);
+                                                self.cached_texture = None;
+                                            }
+                                            if let Some(id) = evict_id {
+                                                self.evict_page_thumb(id);
+                                            }
+                                            ui.close_menu();
                                         }
-                                        self.config.whiten_strength = lvl;
-                                    }
-                                }
 
-                                // Crisp Document Text mode
-                                let is_enhanced = self
-                                    .pages
-                                    .get(self.current_page_idx)
-                                    .map(|p| p.enhance_text)
-                                    .unwrap_or(false);
-                                let crisp_btn = egui::Button::new(
-                                    RichText::new(t.enhance_text).color(if is_enhanced {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text_primary
-                                    }),
-                                )
-                                .fill(if is_enhanced {
-                                    pal.accent
-                                } else {
-                                    pal.input_bg
-                                });
-                                if ui.add(crisp_btn).clicked() {
-                                    if let Some(p) = self.pages.get_mut(self.current_page_idx) {
-                                        p.enhance_text = !p.enhance_text;
-                                        self.cached_texture = None;
-                                    }
-                                }
+                                        ui.separator();
 
-                                // Copy to Windows Clipboard
-                                if ui.button(t.copy_clipboard).clicked() {
-                                    if let Some(p) = self.pages.get(self.current_page_idx) {
-                                        let final_img = p.final_processed_image();
-                                        match copy_image_to_clipboard(&final_img) {
-                                            Ok(()) => {
+                                        // Auto-Crop
+                                        if ui.button(t.auto_crop).clicked() {
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                let oriented = p.rotated_image();
+                                                p.crop = auto_crop_rect(&oriented);
+                                            }
+                                            ui.close_menu();
+                                        }
+
+                                        // Auto-Deskew with visual feedback toast
+                                        if ui.button(t.deskew).clicked() {
+                                            let mut evict_id = None;
+                                            let mut toast_msg = None;
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                let (fixed, deg) = auto_deskew(&p.original);
+                                                if deg.abs() >= 0.24 {
+                                                    p.original = fixed;
+                                                    p.revision = p.revision.wrapping_add(1);
+                                                    evict_id = Some(p.id);
+                                                    self.cached_texture = None;
+                                                    toast_msg = Some(format!(
+                                                        "{} {:+.2}°",
+                                                        t.deskew_applied_prefix, deg
+                                                    ));
+                                                } else {
+                                                    toast_msg =
+                                                        Some(t.deskew_already_straight.to_string());
+                                                }
+                                            }
+                                            if let Some(id) = evict_id {
+                                                self.evict_page_thumb(id);
+                                            }
+                                            if let Some(msg) = toast_msg {
                                                 self.toast = Some(ToastBanner {
-                                                    title: t.copied_toast.to_string(),
+                                                    title: msg,
                                                     saved_path: None,
                                                     created_at: Instant::now(),
                                                 });
                                             }
-                                            Err(err) => {
-                                                self.error_banner = Some(err);
+                                            ui.close_menu();
+                                        }
+
+                                        // Reset Crop
+                                        let has_custom_crop = self
+                                            .pages
+                                            .get(self.current_page_idx)
+                                            .map(|p| !p.crop.is_full())
+                                            .unwrap_or(false);
+                                        if ui
+                                            .add_enabled(
+                                                has_custom_crop,
+                                                egui::Button::new(t.full_page),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                p.crop = CropRect::default();
+                                            }
+                                            ui.close_menu();
+                                        }
+
+                                        ui.separator();
+
+                                        // Background Whitening toggle + live intensity slider inside menu
+                                        let mut whiten_on = self
+                                            .pages
+                                            .get(self.current_page_idx)
+                                            .map(|p| p.whiten_level > 0)
+                                            .unwrap_or(false);
+                                        let whiten_lbl = if whiten_on {
+                                            t.whiten_on
+                                        } else {
+                                            t.whiten_off
+                                        };
+                                        if ui.checkbox(&mut whiten_on, whiten_lbl).changed() {
+                                            let strength = self.config.whiten_strength.max(20);
+                                            let mut evict_id = None;
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                p.whiten_level =
+                                                    if whiten_on { strength } else { 0 };
+                                                evict_id = Some(p.id);
+                                                self.cached_texture = None;
+                                            }
+                                            if let Some(id) = evict_id {
+                                                self.evict_page_thumb(id);
                                             }
                                         }
-                                    }
-                                }
+                                        if whiten_on {
+                                            let mut lvl = self
+                                                .pages
+                                                .get(self.current_page_idx)
+                                                .map(|p| p.whiten_level)
+                                                .unwrap_or(55);
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut lvl, 10..=100)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                let mut evict_id = None;
+                                                if let Some(p) =
+                                                    self.pages.get_mut(self.current_page_idx)
+                                                {
+                                                    p.whiten_level = lvl;
+                                                    evict_id = Some(p.id);
+                                                    self.cached_texture = None;
+                                                }
+                                                if let Some(id) = evict_id {
+                                                    self.evict_page_thumb(id);
+                                                }
+                                                self.config.whiten_strength = lvl;
+                                            }
+                                        }
+
+                                        // Crisp Document Text mode
+                                        let mut is_enhanced = self
+                                            .pages
+                                            .get(self.current_page_idx)
+                                            .map(|p| p.enhance_text)
+                                            .unwrap_or(false);
+                                        if ui.checkbox(&mut is_enhanced, t.enhance_text).changed() {
+                                            let mut evict_id = None;
+                                            if let Some(p) =
+                                                self.pages.get_mut(self.current_page_idx)
+                                            {
+                                                p.enhance_text = is_enhanced;
+                                                evict_id = Some(p.id);
+                                                self.cached_texture = None;
+                                            }
+                                            if let Some(id) = evict_id {
+                                                self.evict_page_thumb(id);
+                                            }
+                                        }
+
+                                        ui.separator();
+
+                                        // Copy image to clipboard
+                                        if ui.button(t.copy_clipboard).clicked() {
+                                            if let Some(p) = self.pages.get(self.current_page_idx) {
+                                                let final_img = p.final_processed_image();
+                                                match copy_image_to_clipboard(&final_img) {
+                                                    Ok(()) => {
+                                                        self.toast = Some(ToastBanner {
+                                                            title: t.copied_toast.to_string(),
+                                                            saved_path: None,
+                                                            created_at: Instant::now(),
+                                                        });
+                                                    }
+                                                    Err(err) => {
+                                                        self.error_banner = Some(err);
+                                                    }
+                                                }
+                                            }
+                                            ui.close_menu();
+                                        }
+
+                                        // Copy OCR text to clipboard (async)
+                                        if ui
+                                            .button(t.copy_ocr_btn)
+                                            .on_hover_text(t.copy_ocr_tip)
+                                            .clicked()
+                                        {
+                                            self.start_copy_ocr_text(ctx);
+                                            ui.close_menu();
+                                        }
+                                    },
+                                );
                             });
 
-                            // Import existing images button (always enabled when not scanning)
+                            // Import existing images button
                             if ui
-                                .add_enabled(!self.is_scanning, egui::Button::new(t.import_btn))
+                                .add_enabled(!busy, egui::Button::new(t.import_btn))
                                 .clicked()
                             {
                                 let picked = pick_image_files_dialog(&self.config.output_folder);
@@ -1608,9 +1874,8 @@ impl RscanApp {
                                 }
                             }
 
-                            // Zoom controls when a page is loaded
+                            // Compact Zoom controls when a page is loaded
                             if has_page {
-                                ui.separator();
                                 if ui.small_button("−").clicked() {
                                     self.zoom = (self.zoom / 1.25).clamp(0.5, 4.0);
                                 }
@@ -1629,43 +1894,42 @@ impl RscanApp {
                                 }
                             }
 
-                            // Right side: Save button + Theme toggle
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let theme_icon = match self.config.theme {
-                                    ThemePreference::System => t.theme_system,
-                                    ThemePreference::Light => t.theme_light,
-                                    ThemePreference::Dark => t.theme_dark,
+                            // Primary Save button (flows cleanly with flex wrap so it is NEVER clipped!)
+                            if has_page && !busy {
+                                let save_label = format!(
+                                    "{} {}",
+                                    t.save_as_btn_prefix,
+                                    self.config.settings.file_format.label()
+                                );
+                                let save_btn = egui::Button::new(
+                                    RichText::new(save_label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.accent_text),
+                                )
+                                .fill(pal.accent)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(5));
+
+                                if ui.add(save_btn).clicked() {
+                                    self.save_document_now(ctx);
+                                }
+                            }
+
+                            // Theme toggle (stays accessible even at very small widths!)
+                            let theme_icon = match self.config.theme {
+                                ThemePreference::System => t.theme_system,
+                                ThemePreference::Light => t.theme_light,
+                                ThemePreference::Dark => t.theme_dark,
+                            };
+                            if ui.button(RichText::new(theme_icon).size(12.5)).clicked() {
+                                self.config.theme = match self.config.theme {
+                                    ThemePreference::System => ThemePreference::Light,
+                                    ThemePreference::Light => ThemePreference::Dark,
+                                    ThemePreference::Dark => ThemePreference::System,
                                 };
-                                if ui.button(RichText::new(theme_icon).size(12.5)).clicked() {
-                                    self.config.theme = match self.config.theme {
-                                        ThemePreference::System => ThemePreference::Light,
-                                        ThemePreference::Light => ThemePreference::Dark,
-                                        ThemePreference::Dark => ThemePreference::System,
-                                    };
-                                    self.config.save();
-                                }
-
-                                if has_page && !self.is_scanning {
-                                    let save_label = format!(
-                                        "{} {}",
-                                        t.save_as_btn_prefix,
-                                        self.config.settings.file_format.label()
-                                    );
-                                    let save_btn = egui::Button::new(
-                                        RichText::new(save_label)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.accent_text),
-                                    )
-                                    .fill(pal.accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(5));
-
-                                    if ui.add(save_btn).clicked() {
-                                        self.save_document_now();
-                                    }
-                                }
-                            });
+                                self.config.save();
+                            }
                         });
                     });
 
@@ -1834,7 +2098,7 @@ impl RscanApp {
                     self.draw_page_and_crop_canvas(ctx, ui, canvas_rect);
                 }
 
-                if self.is_scanning {
+                if self.is_busy() {
                     self.draw_scanning_overlay(ui, canvas_rect);
                 }
 
@@ -1972,6 +2236,13 @@ impl RscanApp {
         let base_scale = (avail_w / img_w as f32).min(avail_h / img_h as f32);
         let scale = base_scale * self.zoom;
         let disp_size = Vec2::new(img_w as f32 * scale, img_h as f32 * scale);
+
+        // Clamp pan so the document can never drift completely off-screen
+        let max_pan_x = (disp_size.x * 0.45).max(80.0);
+        let max_pan_y = (disp_size.y * 0.45).max(80.0);
+        self.pan.x = self.pan.x.clamp(-max_pan_x, max_pan_x);
+        self.pan.y = self.pan.y.clamp(-max_pan_y, max_pan_y);
+
         let img_rect =
             Rect::from_center_size(area.center() - Vec2::new(0.0, 8.0) + self.pan, disp_size);
 
@@ -2260,32 +2531,50 @@ impl RscanApp {
                     .show(ui, |ui| {
                         ui.set_width(296.0);
                         ui.vertical_centered(|ui| {
+                            let (title, status, progress, show_cancel) = if self.is_scanning {
+                                (
+                                    if self.scan_is_preview {
+                                        t.preview_in_progress.to_string()
+                                    } else {
+                                        t.scan_in_progress.to_string()
+                                    },
+                                    self.scan_status.clone(),
+                                    self.scan_progress,
+                                    true,
+                                )
+                            } else {
+                                (
+                                    self.bg_job_title.clone(),
+                                    self.bg_job_status.clone(),
+                                    self.bg_job_progress,
+                                    false,
+                                )
+                            };
+
                             ui.label(
-                                RichText::new(if self.scan_is_preview {
-                                    t.preview_in_progress
-                                } else {
-                                    t.scan_in_progress
-                                })
-                                .size(16.0)
-                                .strong()
-                                .color(pal.text_primary),
+                                RichText::new(title)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(pal.text_primary),
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(&self.scan_status)
+                                RichText::new(status)
                                     .size(12.5)
                                     .color(pal.text_secondary),
                             );
                             ui.add_space(10.0);
                             ui.add(
-                                egui::ProgressBar::new(self.scan_progress.clamp(0.02, 1.0))
+                                egui::ProgressBar::new(progress.clamp(0.02, 1.0))
                                     .animate(true)
                                     .desired_height(6.0),
                             );
-                            ui.add_space(10.0);
-                            if ui.button(t.cancel_btn).clicked() {
-                                if let Some(flag) = &self.cancel_flag {
-                                    flag.store(true, Ordering::Relaxed);
+                            if show_cancel {
+                                ui.add_space(10.0);
+                                if ui.button(t.cancel_btn).clicked() {
+                                    if let Some(flag) = &self.cancel_flag {
+                                        flag.store(true, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         });
@@ -2365,9 +2654,9 @@ impl RscanApp {
 impl eframe::App for RscanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_theme(ctx);
-        self.poll_backend_events();
+        self.poll_backend_events(ctx);
 
-        if !self.is_scanning {
+        if !self.is_busy() {
             let (ctrl_s, ctrl_enter, ctrl_c) = ctx.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::S),
@@ -2376,7 +2665,7 @@ impl eframe::App for RscanApp {
                 )
             });
             if ctrl_s && !self.pages.is_empty() {
-                self.save_document_now();
+                self.save_document_now(ctx);
             } else if ctrl_enter {
                 self.trigger_scan(false);
             } else if ctrl_c && !self.pages.is_empty() {

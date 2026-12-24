@@ -2,6 +2,7 @@ use image::DynamicImage;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 #[derive(Debug, Clone)]
 pub struct OcrWordBox {
@@ -11,9 +12,68 @@ pub struct OcrWordBox {
     pub h: f32,
 }
 
+/// Runs native offline Windows.Media.Ocr on `img` and returns plain multi-line text.
+pub fn recognize_plain_text(img: &DynamicImage) -> String {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() else {
+        return String::new();
+    };
+    let work_img = if img.width() > 2400 || img.height() > 2400 {
+        img.thumbnail(2400, 2400)
+    } else {
+        img.clone()
+    };
+    let rgba = work_img.to_rgba8();
+    let Ok(writer) = DataWriter::new() else {
+        return String::new();
+    };
+    if writer.WriteBytes(rgba.as_raw()).is_err() {
+        return String::new();
+    }
+    let Ok(ibuf) = writer.DetachBuffer() else {
+        return String::new();
+    };
+    let Ok(bitmap) = SoftwareBitmap::CreateCopyFromBuffer(
+        &ibuf,
+        BitmapPixelFormat::Rgba8,
+        rgba.width() as i32,
+        rgba.height() as i32,
+    ) else {
+        return String::new();
+    };
+    let Ok(op) = engine.RecognizeAsync(&bitmap) else {
+        return String::new();
+    };
+    let Ok(result) = op.get() else {
+        return String::new();
+    };
+    let Ok(lines) = result.Lines() else {
+        return String::new();
+    };
+
+    let mut out = Vec::new();
+    let count = lines.Size().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(line) = lines.GetAt(i) {
+            if let Ok(txt) = line.Text() {
+                let s = txt.to_string();
+                if !s.trim().is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out.join("\r\n")
+}
+
 /// Runs native offline Windows.Media.Ocr on `img` and returns recognized words with pixel bounding boxes.
 /// Gracefully returns an empty vector if no OCR language pack is installed on the system.
 pub fn recognize_words(img: &DynamicImage) -> Vec<OcrWordBox> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() else {
         return Vec::new();
     };

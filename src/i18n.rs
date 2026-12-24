@@ -36,17 +36,18 @@ impl Language {
         }
     }
 
-    /// Reads the language selected during Inno Setup installation if present.
+    /// Reads and consumes the language selected during Inno Setup installation if present.
+    pub fn take_installer_language() -> Option<Self> {
+        let appdata = std::env::var_os("APPDATA")?;
+        let p = PathBuf::from(appdata).join("Rscan").join("installer_lang.txt");
+        let content = std::fs::read_to_string(&p).ok()?;
+        let lang = Self::from_code(&content);
+        let _ = std::fs::remove_file(&p);
+        lang
+    }
+
     pub fn detect_initial() -> Self {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let p = PathBuf::from(appdata).join("Rscan").join("installer_lang.txt");
-            if let Ok(content) = std::fs::read_to_string(p) {
-                if let Some(lang) = Self::from_code(&content) {
-                    return lang;
-                }
-            }
-        }
-        Language::French
+        Self::take_installer_language().unwrap_or(Language::French)
     }
 }
 
@@ -105,6 +106,7 @@ pub struct Tr {
     pub id_card_step1_banner: &'static str,
     pub id_card_step2_banner: &'static str,
     pub id_card_scan_back_btn: &'static str,
+    pub edit_menu: &'static str,
     pub rotate_left: &'static str,
     pub rotate_right: &'static str,
     pub full_page: &'static str,
@@ -115,6 +117,15 @@ pub struct Tr {
     pub enhance_text: &'static str,
     pub copy_clipboard: &'static str,
     pub copied_toast: &'static str,
+    pub copy_ocr_btn: &'static str,
+    pub copy_ocr_tip: &'static str,
+    pub ocr_copied_toast: &'static str,
+    pub ocr_empty_toast: &'static str,
+    pub auto_whiten_checkbox: &'static str,
+    pub deskew_applied_prefix: &'static str,
+    pub deskew_already_straight: &'static str,
+    pub exporting_progress: &'static str,
+    pub ocr_running_progress: &'static str,
     pub import_btn: &'static str,
     pub save_as_btn_prefix: &'static str,
     pub pages_panel_title: &'static str,
@@ -203,8 +214,9 @@ static TR_FR: Tr = Tr {
     id_card_step1_banner: "Mode Carte d'identité (1/2) : Placez le RECTO de la carte sur le plateau puis cliquez sur Numériser.",
     id_card_step2_banner: "Mode Carte d'identité (2/2) : Retournez la carte (VERSO) sur le plateau puis cliquez sur Scanner le verso.",
     id_card_scan_back_btn: "Scanner le verso",
-    rotate_left: "↺",
-    rotate_right: "↻",
+    edit_menu: "✏️ Édition ▾",
+    rotate_left: "↺ Pivoter à gauche (-90°)",
+    rotate_right: "↻ Pivoter à droite (+90°)",
     full_page: "⬚ Pleine page",
     auto_crop: "✂ Auto",
     deskew: "📐 Redresser",
@@ -213,6 +225,15 @@ static TR_FR: Tr = Tr {
     enhance_text: "📝 Net",
     copy_clipboard: "📋 Copier",
     copied_toast: "Page copiée dans le presse-papiers !",
+    copy_ocr_btn: "📄 Copier texte",
+    copy_ocr_tip: "Extraire le texte de cette page (Windows OCR) dans le presse-papiers",
+    ocr_copied_toast: "Texte OCR copié dans le presse-papiers !",
+    ocr_empty_toast: "Aucun texte détecté sur cette page (OCR).",
+    auto_whiten_checkbox: "Blanchir automatiquement le fond des nouveaux scans",
+    deskew_applied_prefix: "Page redressée de",
+    deskew_already_straight: "La page est déjà droite.",
+    exporting_progress: "Enregistrement du document en cours…",
+    ocr_running_progress: "Reconnaissance de texte (OCR) en cours…",
     import_btn: "➕ Importer",
     save_as_btn_prefix: "💾 Enregistrer en",
     pages_panel_title: "Pages",
@@ -292,8 +313,9 @@ static TR_EN: Tr = Tr {
     id_card_step1_banner: "ID Card Mode (1/2): Place the FRONT side on the flatbed and click Scan.",
     id_card_step2_banner: "ID Card Mode (2/2): Flip the card (BACK side) on the flatbed and click Scan Back.",
     id_card_scan_back_btn: "Scan Back",
-    rotate_left: "↺",
-    rotate_right: "↻",
+    edit_menu: "✏️ Edit ▾",
+    rotate_left: "↺ Rotate Left (-90°)",
+    rotate_right: "↻ Rotate Right (+90°)",
     full_page: "⬚ Full page",
     auto_crop: "✂ Auto",
     deskew: "📐 Deskew",
@@ -302,6 +324,15 @@ static TR_EN: Tr = Tr {
     enhance_text: "📝 Crisp",
     copy_clipboard: "📋 Copy",
     copied_toast: "Page copied to clipboard!",
+    copy_ocr_btn: "📄 Copy text",
+    copy_ocr_tip: "Extract text from this page (Windows OCR) to clipboard",
+    ocr_copied_toast: "OCR text copied to clipboard!",
+    ocr_empty_toast: "No text detected on this page (OCR).",
+    auto_whiten_checkbox: "Auto-whiten background on new scans",
+    deskew_applied_prefix: "Page straightened by",
+    deskew_already_straight: "Page is already straight.",
+    exporting_progress: "Saving document…",
+    ocr_running_progress: "Running text recognition (OCR)…",
     import_btn: "➕ Import",
     save_as_btn_prefix: "💾 Save as",
     pages_panel_title: "Pages",
@@ -381,8 +412,9 @@ static TR_ES: Tr = Tr {
     id_card_step1_banner: "Modo Tarjeta ID (1/2): Coloca el ANVERSO en el cristal y pulsa Escanear.",
     id_card_step2_banner: "Modo Tarjeta ID (2/2): Dale la vuelta (REVERSO) y pulsa Escanear reverso.",
     id_card_scan_back_btn: "Escanear reverso",
-    rotate_left: "↺",
-    rotate_right: "↻",
+    edit_menu: "✏️ Edición ▾",
+    rotate_left: "↺ Girar izquierda (-90°)",
+    rotate_right: "↻ Girar derecha (+90°)",
     full_page: "⬚ Completa",
     auto_crop: "✂ Auto",
     deskew: "📐 Enderezar",
@@ -391,6 +423,15 @@ static TR_ES: Tr = Tr {
     enhance_text: "📝 Nítido",
     copy_clipboard: "📋 Copiar",
     copied_toast: "¡Página copiada al portapapeles!",
+    copy_ocr_btn: "📄 Copiar texto",
+    copy_ocr_tip: "Extraer texto de esta página (Windows OCR) al portapapeles",
+    ocr_copied_toast: "¡Texto OCR copiado al portapapeles!",
+    ocr_empty_toast: "No se detectó texto en esta página (OCR).",
+    auto_whiten_checkbox: "Blanquear fondo automáticamente en nuevos escaneos",
+    deskew_applied_prefix: "Página enderezada",
+    deskew_already_straight: "La página ya está recta.",
+    exporting_progress: "Guardando documento…",
+    ocr_running_progress: "Reconociendo texto (OCR)…",
     import_btn: "➕ Importar",
     save_as_btn_prefix: "💾 Guardar en",
     pages_panel_title: "Páginas",
@@ -470,8 +511,9 @@ static TR_DE: Tr = Tr {
     id_card_step1_banner: "Ausweis-Modus (1/2): VORDERSEITE auflegen und auf Scannen klicken.",
     id_card_step2_banner: "Ausweis-Modus (2/2): Ausweis wenden (RÜCKSEITE) und auf Rückseite scannen klicken.",
     id_card_scan_back_btn: "Rückseite scannen",
-    rotate_left: "↺",
-    rotate_right: "↻",
+    edit_menu: "✏️ Bearbeiten ▾",
+    rotate_left: "↺ Links drehen (-90°)",
+    rotate_right: "↻ Rechts drehen (+90°)",
     full_page: "⬚ Vollseite",
     auto_crop: "✂ Auto",
     deskew: "📐 Begradigen",
@@ -480,6 +522,15 @@ static TR_DE: Tr = Tr {
     enhance_text: "📝 Scharf",
     copy_clipboard: "📋 Kopieren",
     copied_toast: "Seite in die Zwischenablage kopiert!",
+    copy_ocr_btn: "📄 Text kopieren",
+    copy_ocr_tip: "Text dieser Seite (Windows OCR) in die Zwischenablage kopieren",
+    ocr_copied_toast: "OCR-Text in die Zwischenablage kopiert!",
+    ocr_empty_toast: "Kein Text auf dieser Seite erkannt (OCR).",
+    auto_whiten_checkbox: "Hintergrund bei neuen Scans automatisch aufhellen",
+    deskew_applied_prefix: "Seite begradigt um",
+    deskew_already_straight: "Die Seite ist bereits gerade.",
+    exporting_progress: "Dokument wird gespeichert…",
+    ocr_running_progress: "Texterkennung (OCR) läuft…",
     import_btn: "➕ Importieren",
     save_as_btn_prefix: "💾 Speichern als",
     pages_panel_title: "Seiten",

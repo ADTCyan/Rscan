@@ -200,3 +200,17 @@ fn is_newer_version(remote_tag: &str, current: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer_version("v0.2.1", "0.2.0"));
+        assert!(is_newer_version("v1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.2.1", "0.2.1"));
+        assert!(!is_newer_version("v0.1.9", "0.2.0"));
+        assert!(is_newer_version("0.2.2-beta", "0.2.1"));
+    }
+}
