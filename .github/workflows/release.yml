@@ -1,0 +1,97 @@
+name: Build & Sign Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      attach_tag:
+        description: "Optional existing release tag to attach artifacts to (e.g. v0.2.3)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary (MSVC with ADT VERSIONINFO & icon)
+        run: cargo build --release
+
+      - name: Sign Windows executable (Authenticode)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            Write-Host "WINDOWS_CERT_PFX_BASE64 secret not set — skipping Authenticode signing."
+            exit 0
+          }
+          $certPath = "$env:RUNNER_TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 "target\release\rscan.exe"
+
+      - name: Build Inno Setup multilingual installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "installer\rscan.iss"
+
+      - name: Sign Windows Installer (Authenticode)
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            Write-Host "WINDOWS_CERT_PFX_BASE64 secret not set — skipping installer signing."
+            exit 0
+          }
+          $certPath = "$env:RUNNER_TEMP\codesign.pfx"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          foreach ($installer in Get-ChildItem "dist\Rscan-Setup-*.exe") {
+            & $signtool.FullName sign /fd SHA256 /f $certPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $installer.FullName
+          }
+          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rscan-windows
+          path: dist/Rscan-Setup-*.exe
+
+  publish-release:
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.attach_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built installer
+        uses: actions/download-artifact@v4
+        with:
+          name: rscan-windows
+          path: release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.attach_tag || github.ref_name }}
+          generate_release_notes: true
+          make_latest: true
+          files: release-assets/*

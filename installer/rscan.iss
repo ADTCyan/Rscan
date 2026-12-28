@@ -1,8 +1,9 @@
 ; Script Inno Setup 6 multilingue (FR / EN / ES / DE) pour Rscan
 
 #define MyAppName "Rscan"
-#define MyAppVersion "0.2.2"
-#define MyAppPublisher "Rscan"
+#define MyAppVersion "0.2.3"
+#define MyAppPublisher "ADT"
+#define MyAppURL "https://github.com/ADTCyan/Rscan"
 #define MyAppExeName "Rscan.exe"
 
 [Setup]
@@ -11,7 +12,14 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}
 AppComments=Lightweight native Windows document scanner in Rust
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoCopyright=Copyright (c) {#MyAppPublisher}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription=Rscan — Document Scanner
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

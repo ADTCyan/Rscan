@@ -14,19 +14,31 @@ fn main() {
         dib_frames.push((sz, render_scanner_dib(sz)));
     }
 
-    // 1. Write standard multi-resolution Windows .ico file to assets/rscan.ico for Inno Setup
+    // 1. Write standard multi-resolution Windows .ico file to assets/rscan.ico for Inno Setup & winresource
     let assets_dir = manifest_dir.join("assets");
     let _ = fs::create_dir_all(&assets_dir);
     let ico_path = assets_dir.join("rscan.ico");
     let ico_bytes = build_ico_file(&dib_frames);
     fs::write(&ico_path, ico_bytes).expect("Failed to write assets/rscan.ico");
 
-    // 2. Write compiled Windows .res binary (RT_ICON + RT_GROUP_ICON) and pass it directly to rust-lld
-    let res_path = out_dir.join("rscan_icon.res");
-    let res_bytes = build_win32_res(&dib_frames);
-    fs::write(&res_path, res_bytes).expect("Failed to write rscan_icon.res");
-
-    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    // 2. Embed Windows icon + VERSIONINFO (Publisher: ADT)
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(ico_path.to_str().unwrap());
+        res.set("ProductName", "Rscan");
+        res.set("FileDescription", "Rscan — Document Scanner");
+        res.set("CompanyName", "ADT");
+        res.set("LegalCopyright", "Copyright (c) ADT");
+        res.set("OriginalFilename", "Rscan.exe");
+        res.set("InternalName", "Rscan");
+        res.compile().expect("Failed to compile Windows resources");
+    } else {
+        // Pure-Rust compiled Windows .res binary (RT_ICON + RT_GROUP_ICON) passed directly to rust-lld on GNU
+        let res_path = out_dir.join("rscan_icon.res");
+        let res_bytes = build_win32_res(&dib_frames);
+        fs::write(&res_path, res_bytes).expect("Failed to write rscan_icon.res");
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    }
 }
 
 /// Renders a crisp Fluent Windows scanner icon at `size x size` as a BITMAPINFOHEADER + BGRA + AND-mask DIB.
